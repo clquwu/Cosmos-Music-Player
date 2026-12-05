@@ -8,7 +8,7 @@
 
 Cosmos Music Player is a high-quality music player that supports both iCloud Drive synchronization and local storage, giving users flexibility in how they manage their music. The app is built and designed for the iOS and Apple ecosystem with full CarPlay integration.
 
-A premium audiophile music player for iOS supporting FLAC, WAV, M4A, MP3, Opus, OGG, DSD, and DSF formats with advanced features including Apple CarPlay, DSD playback (DoP & PCM conversion), dual storage options (iCloud/local), playlist management, artist information integration, graphic equalizer, and multi-language support.
+A premium audiophile music player for iOS supporting FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, and DFF (DSD) formats with advanced features including Apple CarPlay, DSD playback (DoP & PCM conversion), dual storage options (iCloud/local), playlist management, artist information integration, graphic equalizer, and multi-language support.
 
 ## Features ✨
 
@@ -232,13 +232,13 @@ You have two storage options:
 #### Option 1: iCloud Drive (Syncs Across Devices)
 1. Open Files app on your iOS device
 2. Navigate to "iCloud Drive" → "Cosmos Music Player"
-3. Add your audio files (FLAC, WAV, M4A, MP3, Opus, OGG, DSD, DSF) to this folder
+3. Add your audio files (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF) to this folder
 4. Files will sync to all your devices signed into the same iCloud account
 
 #### Option 2: Local Storage (This Device Only)
 1. Open Files app on your iOS device
 2. Navigate to "On My iPhone" → "Cosmos Music Player"
-3. Add your audio files (FLAC, WAV, M4A, MP3, Opus, OGG, DSD, DSF) to this folder
+3. Add your audio files (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF) to this folder
 4. Files remain on this device only (no iCloud required)
 
 **Mixed Storage**: You can use both methods simultaneously - the app will find and index music from both locations!
@@ -292,7 +292,7 @@ The app automatically uses your device's language setting. Currently supported:
 - **Discogs API**: Comprehensive music database
 - **iCloud Drive API**: Cross-device synchronization
 
-## File Structure 📂
+## Key Source and Target Structure 📂
 
 ```
 Cosmos Music Player/
@@ -509,7 +509,7 @@ Thank you for contributing! 🚀
 **Music not appearing:**
 - For iCloud files: Check iCloud Drive is enabled and signed in
 - For local files: Ensure files are in the local "Cosmos Music Player" folder
-- Verify files are in a supported format (FLAC, WAV, M4A, MP3, Opus, OGG, DSD, DSF)
+- Verify files are in a supported format (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF)
 - Try manual sync from the app
 - Check both iCloud Drive and "On My iPhone" locations
 
