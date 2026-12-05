@@ -201,7 +201,11 @@ struct PlaylistImportResultSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(Localized.done) { dismiss() }
+                    Button {
+                        dismiss()
+                    } label: {
+                        Label(Localized.done, systemImage: "checkmark")
+                    }
                 }
             }
         }
