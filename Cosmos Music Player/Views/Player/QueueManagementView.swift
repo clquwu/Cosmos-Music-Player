@@ -38,8 +38,10 @@ struct QueueManagementView: View {
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
-                                Button(Localized.done) {
+                                Button {
                                     dismiss()
+                                } label: {
+                                    Label(Localized.done, systemImage: "checkmark")
                                 }
                             }
                         }
