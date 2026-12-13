@@ -155,8 +155,10 @@ struct SettingsView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(Localized.done) {
+                    Button {
                         dismiss()
+                    } label: {
+                        Label(Localized.done, systemImage: "checkmark")
                     }
                 }
             }
@@ -270,21 +272,16 @@ struct SettingsView: View {
             }
 
             Section {
-                VStack(alignment: .leading, spacing: Design.Spacing.s) {
+                Picker(selection: $deleteSettings.dsdPlaybackMode) {
+                    ForEach(DSDPlaybackMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                } label: {
                     Text(Localized.dsdPlaybackMode)
-
-                    Picker(Localized.dsdPlaybackMode, selection: $deleteSettings.dsdPlaybackMode) {
-                        ForEach(DSDPlaybackMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .onChange(of: deleteSettings.dsdPlaybackMode) { _, _ in
-                        deleteSettings.save()
-                    }
                 }
-                .padding(.vertical, Design.Spacing.xs)
+                .onChange(of: deleteSettings.dsdPlaybackMode) { _, _ in
+                    deleteSettings.save()
+                }
             } footer: {
                 Text(Localized.dsdPlaybackModeDescription + "\n\n" + deleteSettings.dsdPlaybackMode.description)
             }

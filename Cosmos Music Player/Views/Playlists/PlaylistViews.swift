@@ -112,10 +112,15 @@ struct PlaylistsScreen: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 LibrarySearchButton(state: search)
                 if !playlists.isEmpty {
-                    Button(isEditMode ? Localized.done : Localized.edit) {
+                    Button {
                         withAnimation {
                             isEditMode.toggle()
                         }
+                    } label: {
+                        Label(
+                            isEditMode ? Localized.done : Localized.edit,
+                            systemImage: isEditMode ? "checkmark" : "pencil"
+                        )
                     }
                 }
                 createButton
@@ -1005,10 +1010,12 @@ struct PlaylistDetailScreen: View {
                 // Edit lives in "…" with Export; while editing, Done takes
                 // its place in the bar.
                 if isEditMode {
-                    Button(Localized.done) {
+                    Button {
                         withAnimation {
                             isEditMode = false
                         }
+                    } label: {
+                        Label(Localized.done, systemImage: "checkmark")
                     }
                 } else {
                     PlaylistMoreMenu(playlist: playlist, hasSongs: !tracks.isEmpty) {
@@ -1662,8 +1669,10 @@ struct PlaylistManagementView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(Localized.done) {
+                    Button {
                         dismiss()
+                    } label: {
+                        Label(Localized.done, systemImage: "checkmark")
                     }
                 }
             }
