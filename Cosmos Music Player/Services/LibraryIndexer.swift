@@ -113,7 +113,7 @@ private struct ParsedAudioFile {
     let albumArtistIds: [Int64]
 }
 
-private struct FileFingerprint {
+private struct FileFingerprint: Sendable {
     let modificationDate: Int64?
     let fileSize: Int64?
 }
@@ -458,7 +458,17 @@ class LibraryIndexer: NSObject, ObservableObject {
         case offline
     }
 
-    static let shared = LibraryIndexer()
+    private static var hasInitializedShared = false
+    static let shared: LibraryIndexer = {
+        hasInitializedShared = true
+        return LibraryIndexer()
+    }()
+    /// Returns the shared indexer only if it has already been created, so
+    /// background suspension hooks never lazily spin up LibraryIndexer (and
+    /// DatabaseManager) just to check whether a scan is running.
+    static var sharedIfInitialized: LibraryIndexer? {
+        hasInitializedShared ? shared : nil
+    }
 
     @Published var isIndexing = false {
         // One "Library scan" signpost per scan, however it ends (complete,
@@ -489,6 +499,11 @@ class LibraryIndexer: NSObject, ObservableObject {
     /// authoritative completion. AppCoordinator still runs state restoration
     /// after a partial/failed scan, but must not infer deletions from it.
     private(set) var lastCompletedScanWasAuthoritative = false
+    /// Whether the most recently completed scan skipped one or more files
+    /// whose iCloud downloads had not landed yet. Playlist orphan cleanup and
+    /// cloud playlist overwrites must not run while tracks are still pending
+    /// download, or those tracks are dropped from playlists.
+    private(set) var lastCompletedScanHadPendingDownloads = false
     /// Roots the most recently completed scan could only partly enumerate.
     /// Destructive maintenance skips the tracks under these rather than
     /// refusing to run at all.
@@ -588,6 +603,7 @@ class LibraryIndexer: NSObject, ObservableObject {
     
     private func setupMetadataQuery() {
         metadataQuery.delegate = self
+        metadataQuery.notificationBatchingInterval = 1.0
 
         // The search scope is NOT resolved here. This runs from init(), which
         // happens on the main actor while the app launches, and asking
@@ -1149,6 +1165,7 @@ class LibraryIndexer: NSObject, ObservableObject {
         // lastCompletedScanIncompleteRoots.
         lastCompletedScanWasAuthoritative = !scanHadFileFailures
             && !scanWasInterrupted
+        lastCompletedScanHadPendingDownloads = scanHadPendingDownloads
         lastCompletedScanIncompleteRoots = incompleteRoots
         completedScanGeneration = generation
         print(message)
@@ -1168,6 +1185,7 @@ class LibraryIndexer: NSObject, ObservableObject {
         // maintenance is separately gated by this outcome, and the scan-success
         // timestamp is deliberately not written so the scan itself retries.
         lastCompletedScanWasAuthoritative = false
+        lastCompletedScanHadPendingDownloads = scanHadPendingDownloads
         completedScanGeneration = generation
         print(message)
     }
@@ -1505,19 +1523,123 @@ class LibraryIndexer: NSObject, ObservableObject {
         )
     }
 
+    private nonisolated static let inboxSupportedAudioExtensions: Set<String> = [
+        "flac", "mp3", "wav", "m4a", "aac", "opus", "ogg", "oga", "dsf", "dff"
+    ]
+
+    /// True when `url` resides inside this app's local `Documents/` directory.
+    nonisolated static func isInsideAppDocuments(_ url: URL) -> Bool {
+        guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return false
+        }
+        let canonical = DatabaseManager.canonicalPath(url.path)
+        let docsCanonical = DatabaseManager.canonicalPath(documentsURL.path)
+        return canonical == docsCanonical || canonical.hasPrefix(docsCanonical + "/")
+    }
+
+    /// Moves an audio file delivered by iOS "Open in Cosmos" out of the hidden
+    /// `Documents/Inbox/` drop-box into the visible `Documents/` folder (which
+    /// appears under "On My iPhone → Cosmos" in the Files app).
+    ///
+    /// If `url` is not inside `Documents/Inbox/`, it is returned unchanged.
+    nonisolated static func relocateInboxAudioFileIfNeeded(_ url: URL) -> URL {
+        guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return url
+        }
+        let canonical = DatabaseManager.canonicalPath(url.path)
+        let inboxURL = documentsURL.appendingPathComponent("Inbox", isDirectory: true)
+        let inboxCanonical = DatabaseManager.canonicalPath(inboxURL.path)
+        guard canonical.hasPrefix(inboxCanonical + "/") else {
+            return url
+        }
+
+        let fm = FileManager.default
+        let fileName = url.lastPathComponent
+        let baseName = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension
+        var destination = documentsURL.appendingPathComponent(fileName)
+
+        if fm.fileExists(atPath: destination.path) {
+            let sourceSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+            let destSize = (try? fm.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value
+            if let sourceSize, let destSize, sourceSize == destSize {
+                // Identical copy already exists in Documents: remove the Inbox duplicate.
+                try? fm.removeItem(at: url)
+                print("📥 Removed duplicate Inbox copy (already in Documents): \(fileName)")
+                return destination
+            }
+
+            // Pick a unique name in Documents so we never overwrite a different file.
+            var suffix = 2
+            while fm.fileExists(atPath: destination.path) {
+                let candidateName = ext.isEmpty ? "\(baseName) \(suffix)" : "\(baseName) \(suffix).\(ext)"
+                destination = documentsURL.appendingPathComponent(candidateName)
+                suffix += 1
+            }
+        }
+
+        do {
+            try fm.moveItem(at: url, to: destination)
+            print("📥 Moved opened audio file from Inbox to Documents: \(destination.lastPathComponent)")
+            return destination
+        } catch {
+            print("⚠️ Failed to move \(fileName) from Inbox to Documents: \(error)")
+            return url
+        }
+    }
+
+    /// Migrates any audio files previously left in `Documents/Inbox/` into the
+    /// visible `Documents/` folder and updates any existing track rows so
+    /// favorites, playlists, covers, and lyrics carry over seamlessly.
+    nonisolated func migrateExistingInboxAudioFiles() {
+        let fm = FileManager.default
+        guard let documentsURL = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let inboxURL = documentsURL.appendingPathComponent("Inbox", isDirectory: true)
+        guard fm.fileExists(atPath: inboxURL.path),
+              let entries = try? fm.contentsOfDirectory(at: inboxURL, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return
+        }
+
+        for fileURL in entries {
+            guard (try? fileURL.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
+            guard Self.inboxSupportedAudioExtensions.contains(fileURL.pathExtension.lowercased()) else { continue }
+
+            let oldStableId = DatabaseManager.generatePathStableId(forPath: fileURL.path)
+            let movedURL = Self.relocateInboxAudioFileIfNeeded(fileURL)
+            guard DatabaseManager.canonicalPath(movedURL.path) != DatabaseManager.canonicalPath(fileURL.path) else {
+                continue
+            }
+
+            let newStableId = DatabaseManager.generatePathStableId(forPath: movedURL.path)
+            try? databaseManager.migrateTrackStableIdAndPath(
+                oldStableId: oldStableId,
+                newStableId: newStableId,
+                newPath: movedURL.path
+            )
+        }
+    }
+
     @discardableResult
-    func processExternalFile(_ fileURL: URL, allowExcludedReimport: Bool = false) async -> Bool {
+    nonisolated func processExternalFile(
+        _ fileURL: URL,
+        allowExcludedReimport: Bool = false,
+        notifyImmediately: Bool = true
+    ) async -> Bool {
         let result = await processExternalFileResult(
             fileURL,
-            allowExcludedReimport: allowExcludedReimport
+            allowExcludedReimport: allowExcludedReimport,
+            notifyImmediately: notifyImmediately
         )
         if case .inserted = result { return true }
         return false
     }
 
-    private func processExternalFileResult(
+    nonisolated private func processExternalFileResult(
         _ fileURL: URL,
-        allowExcludedReimport: Bool = false
+        allowExcludedReimport: Bool = false,
+        notifyImmediately: Bool = true
     ) async -> ExternalFileProcessingResult {
         // Reject network URLs
         if let scheme = fileURL.scheme?.lowercased(), ["http", "https", "ftp", "sftp"].contains(scheme) {
@@ -1527,24 +1649,21 @@ class LibraryIndexer: NSObject, ObservableObject {
 
         do {
             print("🎵 Starting to process external file: \(fileURL.lastPathComponent)")
-            print("📱 Processing external file from: \(fileURL.path)")
-
-            print("🆔 Generating stable ID for: \(fileURL.lastPathComponent)")
             let stableId = try generateStableId(for: fileURL)
-            print("🆔 Generated stable ID: \(stableId)")
 
             let fingerprint = try fileFingerprint(for: fileURL)
             let existingTrack = try existingTrack(stableId: stableId, path: fileURL.path)
 
             if let existingTrack, !needsMetadataRefresh(existingTrack, fingerprint: fingerprint) {
                 print("⏭️ Track metadata is current: \(fileURL.lastPathComponent)")
-                print("📍 Existing DB path: \(existingTrack.path)")
                 if allowExcludedReimport && DeleteSettings.isTrackExcluded(stableId) {
                     DeleteSettings.removeExcludedTrack(stableId)
                     print("✅ Cleared exclusion for already-present track: \(fileURL.lastPathComponent)")
                 }
-                if allowExcludedReimport {
-                    NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+                if allowExcludedReimport && notifyImmediately {
+                    await MainActor.run {
+                        NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+                    }
                 }
                 return .alreadyPresent
             }
@@ -1569,7 +1688,7 @@ class LibraryIndexer: NSObject, ObservableObject {
                 parsedFile,
                 replacing: existingTrack,
                 sourceDescription: "external file",
-                notifyImmediately: true
+                notifyImmediately: notifyImmediately
             )
 
             // Remove only this track from exclusion after successful explicit re-import.
@@ -1586,20 +1705,15 @@ class LibraryIndexer: NSObject, ObservableObject {
             return .failed
         } catch {
             print("❌ Failed to process external track at \(fileURL.lastPathComponent): \(error)")
-            print("❌ Error type: \(type(of: error))")
-            print("❌ Error details: \(String(describing: error))")
             return .failed
         }
     }
     
     @objc private func queryDidGatherInitialResults() {
+        // Never iterate `metadataQuery.result(at:)` without `disableUpdates()`:
+        // the query enters live-update mode immediately and concurrent iCloud
+        // changes can mutate the array mid-loop, throwing NSRangeException.
         print("🔍 NSMetadataQuery gathered initial results: \(metadataQuery.resultCount) items")
-        for i in 0..<metadataQuery.resultCount {
-            if let item = metadataQuery.result(at: i) as? NSMetadataItem,
-               let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL {
-                print("  Found: \(url.lastPathComponent)")
-            }
-        }
         // Capture ownership synchronously with the notification. The Task may
         // not run until after another scan starts or the current one is
         // cancelled, and a bare Bool cannot distinguish those generations.
@@ -1786,12 +1900,36 @@ class LibraryIndexer: NSObject, ObservableObject {
             return true
         }
 
+        // Snapshot URLs + fingerprints synchronously while updates are disabled
+        // (< 1 ms), then re-enable updates BEFORE awaiting any file/DB work so
+        // the query is never frozen across minutes of I/O and the main actor
+        // never runs per-file SQLite/stat calls.
+        let supportedFormats: Set<String> = ["flac", "mp3", "wav", "m4a", "aac", "opus", "ogg", "oga", "dsf", "dff"]
+        var snapshot: [(url: URL, fingerprint: FileFingerprint)] = []
+        let rawItemCount: Int
+
         metadataQuery.disableUpdates()
-        defer { metadataQuery.enableUpdates() }
+        do {
+            defer { metadataQuery.enableUpdates() }
+            rawItemCount = metadataQuery.resultCount
+            snapshot.reserveCapacity(rawItemCount)
+            // Guard against any NSRangeException if CloudDocs mutates the
+            // backing result array concurrently despite disableUpdates().
+            try? ObjCExceptionCatcher.tryCatch {
+                for i in 0..<rawItemCount {
+                    guard i < self.metadataQuery.resultCount,
+                          let item = self.metadataQuery.result(at: i) as? NSMetadataItem,
+                          let fileURL = item.value(forAttribute: NSMetadataItemURLKey) as? URL else {
+                        continue
+                    }
+                    let ext = fileURL.pathExtension.lowercased()
+                    guard supportedFormats.contains(ext) else { continue }
+                    snapshot.append((url: fileURL, fingerprint: self.metadataFingerprint(for: item)))
+                }
+            }
+        }
 
-        let itemCount = metadataQuery.resultCount
-
-        if itemCount == 0 {
+        if rawItemCount == 0 {
             guard let generation else {
                 print("⏭️ Ignoring empty metadata-query update outside an explicit scan")
                 return false
@@ -1810,6 +1948,7 @@ class LibraryIndexer: NSObject, ObservableObject {
                 return true
             }
             queryResultScanGeneration = generation
+            scanCollectedFiles.append(contentsOf: snapshot.map(\.url))
         }
         defer {
             if let generation, queryResultScanGeneration == generation {
@@ -1817,29 +1956,64 @@ class LibraryIndexer: NSObject, ObservableObject {
             }
         }
 
-        var processedCount = 0
+        let totalItems = snapshot.count
+        guard totalItems > 0 else { return false }
 
-        for i in 0..<itemCount {
-            if let generation {
-                guard isActiveScan(generation, mode: .metadataQuery) else { return false }
-                if metadataGatheringTimedOutGeneration == generation {
-                    print("⏭️ Yielding partial metadata-query snapshot to direct scan")
-                    return true
+        let maxConcurrentFiles = 4
+        var processedCount = 0
+        var nextIndex = 0
+        var lastProgressPublish = ContinuousClock.now
+        var timedOut = false
+
+        await withTaskGroup(of: Void.self) { group in
+            while nextIndex < min(maxConcurrentFiles, totalItems) {
+                let entry = snapshot[nextIndex]
+                group.addTask { [weak self] in
+                    await self?.processMetadataSnapshotItem(
+                        fileURL: entry.url,
+                        fingerprint: entry.fingerprint,
+                        generation: generation
+                    )
+                }
+                nextIndex += 1
+            }
+
+            while await group.next() != nil {
+                if let generation {
+                    if !isActiveScan(generation, mode: .metadataQuery) {
+                        group.cancelAll()
+                        continue
+                    }
+                    if metadataGatheringTimedOutGeneration == generation {
+                        print("⏭️ Yielding partial metadata-query snapshot to direct scan")
+                        timedOut = true
+                        group.cancelAll()
+                        continue
+                    }
+                }
+
+                processedCount += 1
+                let now = ContinuousClock.now
+                if processedCount == totalItems || now - lastProgressPublish >= .milliseconds(250) {
+                    lastProgressPublish = now
+                    indexingProgress = Double(processedCount) / Double(totalItems)
+                }
+
+                if nextIndex < totalItems {
+                    let entry = snapshot[nextIndex]
+                    group.addTask { [weak self] in
+                        await self?.processMetadataSnapshotItem(
+                            fileURL: entry.url,
+                            fingerprint: entry.fingerprint,
+                            generation: generation
+                        )
+                    }
+                    nextIndex += 1
                 }
             }
-            guard let item = metadataQuery.result(at: i) as? NSMetadataItem else { continue }
-
-            await processMetadataItem(item, generation: generation)
-
-            processedCount += 1
-            // Throttle progress updates and yield so the UI stays responsive
-            // during large imports
-            if processedCount % 10 == 0 || processedCount == itemCount {
-                indexingProgress = Double(processedCount) / Double(itemCount)
-            }
-            await Task.yield()
         }
 
+        if timedOut { return true }
         if let generation, metadataGatheringTimedOutGeneration == generation {
             return true
         }
@@ -1952,6 +2126,9 @@ class LibraryIndexer: NSObject, ObservableObject {
             }
         }
         
+        // Migrate any audio files left in Documents/Inbox into visible Documents
+        migrateExistingInboxAudioFiles()
+
         // Scan local Documents folder
         let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         print("📱 Scanning local Documents folder: \(documentsPath.path)")
@@ -2076,6 +2253,70 @@ class LibraryIndexer: NSObject, ObservableObject {
         )
     }
 
+    private static let cachedDocumentsCanonical: String? = {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            .map { DatabaseManager.canonicalPath($0.path) }
+    }()
+
+    private static let cachedInboxCanonical: String? = {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            .map { DatabaseManager.canonicalPath($0.appendingPathComponent("Inbox").path) }
+    }()
+
+    private static let cachedTmpCanonical: String = {
+        DatabaseManager.canonicalPath(FileManager.default.temporaryDirectory.path)
+    }()
+
+    private var cachedICloudRootCanonical: String?
+    private var cachedICloudRootCheckedAt: Date?
+
+    private func resolvedICloudRootCanonical() -> String? {
+        let now = Date()
+        if let checkedAt = cachedICloudRootCheckedAt, now.timeIntervalSince(checkedAt) < 10 {
+            return cachedICloudRootCanonical
+        }
+        let resolved = stateManager.getMusicFolderURL().map { DatabaseManager.canonicalPath($0.path) }
+        cachedICloudRootCanonical = resolved
+        cachedICloudRootCheckedAt = now
+        return resolved
+    }
+
+    /// Returns true for root/system/transient directories that must never be
+    /// turned into automatic folder playlists (issue #130).
+    func shouldSkipFolderPlaylist(for folderPath: String) -> Bool {
+        let canonical = DatabaseManager.canonicalPath(folderPath)
+        if let docsCanonical = Self.cachedDocumentsCanonical, canonical == docsCanonical {
+            return true
+        }
+        if let inboxCanonical = Self.cachedInboxCanonical,
+           canonical == inboxCanonical || canonical.hasPrefix(inboxCanonical + "/") {
+            return true
+        }
+        if let iCloudCanonical = resolvedICloudRootCanonical(), canonical == iCloudCanonical {
+            return true
+        }
+        for linked in LinkedFolderStore.shared.folders {
+            if canonical == DatabaseManager.canonicalPath(linked.path) {
+                return true
+            }
+        }
+        let tmpCanonical = Self.cachedTmpCanonical
+        if canonical == tmpCanonical || canonical.hasPrefix(tmpCanonical + "/") {
+            return true
+        }
+        if canonical.contains("/File Provider Storage") {
+            let pathComponents = URL(fileURLWithPath: canonical).pathComponents
+            if pathComponents.contains("File Provider Storage") {
+                return true
+            }
+        }
+        let folderName = URL(fileURLWithPath: canonical).lastPathComponent
+        if folderName.isEmpty || folderName == "Inbox" || folderName == "tmp" {
+            return true
+        }
+        return false
+    }
+
     private func processFolderPlaylists(allMusicFiles: [URL], generation: Int) async {
         guard isActiveScan(generation) else { return }
         guard !scanHadIncompleteRoots else {
@@ -2093,13 +2334,9 @@ class LibraryIndexer: NSObject, ObservableObject {
 
         for fileURL in allMusicFiles {
             let parentFolder = fileURL.deletingLastPathComponent()
-            let folderPath = parentFolder.path
+            let folderPath = DatabaseManager.canonicalPath(parentFolder.path)
 
-            // Skip if it's directly in Documents or iCloud root
-            let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!.path
-            let iCloudMusicPath = stateManager.getMusicFolderURL()?.path
-
-            if folderPath == documentsPath || folderPath == iCloudMusicPath {
+            if shouldSkipFolderPlaylist(for: folderPath) {
                 continue
             }
 
@@ -2174,19 +2411,14 @@ class LibraryIndexer: NSObject, ObservableObject {
         guard DeleteSettings.load().autoCreateFolderPlaylists else { return }
 
         let parentFolder = fileURL.deletingLastPathComponent()
-        let folderPath = parentFolder.path
-        let documentsPath = FileManager.default.urls(
-            for: .documentDirectory,
-            in: .userDomainMask
-        ).first?.path
-        let iCloudMusicPath = stateManager.getMusicFolderURL()?.path
-
-        guard folderPath != documentsPath, folderPath != iCloudMusicPath else { return }
+        let folderPath = DatabaseManager.canonicalPath(parentFolder.path)
+        guard !shouldSkipFolderPlaylist(for: folderPath) else { return }
         await processFolderPlaylist(folderPath: folderPath, musicFiles: [fileURL])
     }
     
     private func scanLocalDocuments(generation: Int) async {
         guard isActiveScan(generation, mode: .offline) else { return }
+        migrateExistingInboxAudioFiles()
         let documentsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         
         do {
@@ -2532,26 +2764,17 @@ class LibraryIndexer: NSObject, ObservableObject {
         }
     }
     
-    private func processMetadataItem(_ item: NSMetadataItem, generation: Int?) async {
+    nonisolated private func processMetadataSnapshotItem(
+        fileURL: URL,
+        fingerprint: FileFingerprint,
+        generation: Int?
+    ) async {
         let signpost = Perf.begin("Index file")
         defer { Perf.end("Index file", signpost) }
-        if let generation, !isActiveScan(generation, mode: .metadataQuery) { return }
-        guard let fileURL = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { return }
-        let ext = fileURL.pathExtension.lowercased()
-        let supportedFormats = ["flac", "mp3", "wav", "m4a", "aac", "opus", "ogg", "oga", "dsf", "dff"]
-        guard supportedFormats.contains(ext) else { return }
-
-        // Recorded even when the track itself is already current: folder
-        // playlists describe what is on disk, not what this pass re-parsed.
-        // Only during an owned scan - a live query keeps sending updates
-        // between scans and this list would otherwise grow without bound.
-        if generation != nil {
-            scanCollectedFiles.append(fileURL)
-        }
+        if let generation, !(await isActiveScan(generation, mode: .metadataQuery)) { return }
 
         do {
             let stableId = try generateStableId(for: fileURL)
-            let fingerprint = metadataFingerprint(for: item)
             let existingTrack = try existingTrack(stableId: stableId, path: fileURL.path)
 
             if let existingTrack, !needsMetadataRefresh(existingTrack, fingerprint: fingerprint) {
@@ -2576,7 +2799,7 @@ class LibraryIndexer: NSObject, ObservableObject {
             if !tagRefreshOnly {
                 try await CloudDownloadManager.shared.ensureLocal(fileURL, downloadTimeout: 0)
             }
-            if let generation, !isActiveScan(generation, mode: .metadataQuery) { return }
+            if let generation, !(await isActiveScan(generation, mode: .metadataQuery)) { return }
 
             let parsedFile: ParsedAudioFile
             do {
@@ -2585,37 +2808,32 @@ class LibraryIndexer: NSObject, ObservableObject {
                 abandonTagRefresh(stableId: stableId, fileURL: fileURL, error: error)
                 return
             }
-            if let generation, !isActiveScan(generation, mode: .metadataQuery) { return }
+            if let generation, !(await isActiveScan(generation, mode: .metadataQuery)) { return }
             try await saveParsedFile(
                 parsedFile,
                 replacing: existingTrack,
                 sourceDescription: "iCloud file"
             )
-            clearScanFileFailure(forFileAt: fileURL)
+            await clearScanFileFailure(forFileAt: fileURL)
 
             // Live metadata updates do not own a scan completion, so they do
             // not run processFolderPlaylists. Add the newly-landed track now.
             if generation == nil {
                 await processLiveFolderPlaylist(for: fileURL)
             }
-            
-            // Check if file is downloaded (for iCloud files)
-            await checkDownloadStatus(for: fileURL)
-
         } catch AudioParseError.unplayableFormat {
             // See the matching case in processLocalFile: a skip, not a failure.
             print("⏭️ Not indexing unplayable file: \(fileURL.lastPathComponent)")
             await removeUnplayableTrackRow(at: fileURL)
-            clearScanFileFailure(forFileAt: fileURL)
+            await clearScanFileFailure(forFileAt: fileURL)
         } catch CloudDownloadError.downloadPending {
             // Also not a failure - see recordScanPendingDownload().
-            print("⏳ Skipping until its download lands: \(fileURL.lastPathComponent)")
-            recordScanPendingDownload()
+            await recordScanPendingDownload()
         } catch let error as DatabaseError where error.isInterruptionError {
             // See the matching case in processLocalFile: the database was
             // suspended, which is not this file's fault.
             print("⏸️ Database suspended while indexing \(fileURL.lastPathComponent) - will retry")
-            recordScanInterrupted()
+            await recordScanInterrupted()
         } catch {
             print("Failed to process track at \(fileURL): \(error)")
             await recordScanFileFailure(forFileAt: fileURL)
@@ -2901,7 +3119,8 @@ class LibraryIndexer: NSObject, ObservableObject {
                     // Process the file directly from its original location
                     let processingResult = await processExternalFileResult(
                         url,
-                        allowExcludedReimport: true
+                        allowExcludedReimport: true,
+                        notifyImmediately: false
                     )
                     guard processingResult.succeeded else {
                         print("⏳ Keeping failed shared import for retry: \(filename)")
@@ -2938,6 +3157,7 @@ class LibraryIndexer: NSObject, ObservableObject {
 
             // Create folder playlists for shared files
             await processSharedFolderPlaylists(folderGroups: folderGroups)
+            postPendingLibraryRefresh()
 
             if pendingFiles.isEmpty {
                 try FileManager.default.removeItem(at: sharedDataURL)
@@ -2967,7 +3187,9 @@ class LibraryIndexer: NSObject, ObservableObject {
         print("📁 Processing \(folderGroups.count) shared folder playlists...")
 
         for (folderPath, musicFiles) in folderGroups {
-            let folderURL = URL(fileURLWithPath: folderPath)
+            let canonicalFolderPath = DatabaseManager.canonicalPath(folderPath)
+            guard !shouldSkipFolderPlaylist(for: canonicalFolderPath) else { continue }
+            let folderURL = URL(fileURLWithPath: canonicalFolderPath)
             let folderName = folderURL.lastPathComponent
 
             print("📂 Processing shared folder playlist for: \(folderName)")
@@ -2981,10 +3203,21 @@ class LibraryIndexer: NSObject, ObservableObject {
                     trackStableIds.append(stableId)
                 }
 
+                // Never create an empty playlist if none of the shared files
+                // actually resolved to indexed rows in SQLite (issue #130).
+                let indexedTrackIds = Set(
+                    try databaseManager.getTracksByStableIdsPreservingOrder(trackStableIds).map(\.stableId)
+                )
+                trackStableIds = trackStableIds.filter { indexedTrackIds.contains($0) }
+                guard !trackStableIds.isEmpty else {
+                    print("⏭️ Skipping shared folder playlist '\(folderName)' - no indexed tracks found")
+                    continue
+                }
+
                 print("🎵 Found \(trackStableIds.count) tracks in shared folder: \(folderName)")
 
                 // Check if a folder playlist already exists for this path
-                if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: folderPath) {
+                if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: canonicalFolderPath) {
                     print("🔄 Syncing existing shared folder playlist: \(existingPlaylist.title)")
 
                     // Sync the existing playlist with current folder contents
@@ -2994,7 +3227,7 @@ class LibraryIndexer: NSObject, ObservableObject {
                     // Create new folder playlist for shared folder
                     print("➕ Creating new shared folder playlist: \(folderName)")
 
-                    let playlist = try databaseManager.createFolderPlaylist(title: folderName, folderPath: folderPath)
+                    let playlist = try databaseManager.createFolderPlaylist(title: folderName, folderPath: canonicalFolderPath)
                     try databaseManager.syncPlaylistWithFolder(playlistId: playlist.id!, trackStableIds: trackStableIds)
                     print("✅ Created shared folder playlist '\(playlist.title)' with \(trackStableIds.count) tracks")
                 }
@@ -3172,13 +3405,15 @@ class LibraryIndexer: NSObject, ObservableObject {
 
                     // Import a new file or refresh an existing file whose
                     // fingerprint changed.
-                    await processExternalFile(resolvedURL)
+                    await processExternalFile(resolvedURL, notifyImmediately: false)
                     print("✅ Processed stored external file: \(resolvedURL.lastPathComponent)")
 
                 } catch {
                     print("❌ Failed to resolve bookmark for stableId \(stableId): \(error)")
                 }
             }
+
+            postPendingLibraryRefresh()
 
         } catch {
             print("❌ Failed to process stored external bookmarks: \(error)")
@@ -3410,12 +3645,13 @@ extension LibraryIndexer {
     nonisolated private func processLinkedFile(_ fileURL: URL, generation: Int) async {
         if !CloudDownloadManager.isLocallyResident(fileURL),
            (try? fileURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true {
-            do {
-                try FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
-                print("⏳ Linked song is downloading, will be indexed next scan: \(fileURL.lastPathComponent)")
-            } catch {
-                print("⚠️ Could not start downloading linked song \(fileURL.lastPathComponent): \(error)")
-            }
+            // Route through CloudDownloadManager's bounded background queue so
+            // linking a 200-song iCloud Drive folder doesn't kick off 200
+            // simultaneous downloads at once.
+            await CloudDownloadManager.shared.requestBackgroundDownload(
+                fileURL,
+                bypassAppICloudGate: true
+            )
             await recordScanPendingDownload()
             return
         }
@@ -3552,146 +3788,96 @@ class AudioMetadataParser {
             throw AudioParseError.fileNotReadable
         }
         
-        print("📊 FLAC file size: \(fileSize) bytes for \(url.lastPathComponent)")
-        
         // or too small (<1KB)
         guard fileSize > 1024 else {
             print("❌ FLAC file size is unreasonable: \(fileSize) bytes")
             throw AudioParseError.fileSizeError
         }
         
-        print("📖 Reading FLAC data for: \(url.lastPathComponent)")
-        
-        // Use NSFileCoordinator to properly read iCloud files
-        let data: Data = try await withCheckedThrowingContinuation { continuation in
+        // Read ONLY the FLAC metadata blocks via FileHandle inside
+        // NSFileCoordinator. Memory-mapping the entire file (.mappedIfSafe)
+        // and reading it after coordination ended risked SIGBUS when iCloud
+        // updated/evicted the file, and fell back to heap-loading entire
+        // 50-150 MB FLAC files on FileProvider volumes.
+        let blocks: AudioFileHeaderReader.FLACHeaderBlocks = try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
-                var error: NSError?
-                let coordinator = NSFileCoordinator()
-                var coordinatedData: Data?
-                var coordinatedError: Error?
-                
-                coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &error) { (readingURL) in
-                    do {
-                        // Create fresh URL to avoid stale metadata
+                do {
+                    let result = try AudioFileHeaderReader.readCoordinated(at: url) { readingURL in
                         let freshURL = URL(fileURLWithPath: readingURL.path)
-                        print("🔄 Using NSFileCoordinator to read: \(freshURL.lastPathComponent)")
-                        
-                        // Check if file actually exists at path
                         guard FileManager.default.fileExists(atPath: freshURL.path) else {
-                            coordinatedError = AudioParseError.fileNotReadable
-                            return
+                            throw AudioParseError.fileNotReadable
                         }
-                        
-                        // Map instead of loading the whole file - metadata lives at
-                        // the start, and 2000 x full FLAC reads spikes memory
-                        coordinatedData = try Data(contentsOf: freshURL, options: .mappedIfSafe)
-                        print("✅ FLAC data read successfully via NSFileCoordinator: \(coordinatedData?.count ?? 0) bytes")
-                    } catch {
-                        print("❌ Failed to read FLAC data via NSFileCoordinator: \(error)")
-                        coordinatedError = error
+                        return try AudioFileHeaderReader.readFLACMetadataBlocks(
+                            from: freshURL,
+                            includePicture: false
+                        )
                     }
-                }
-                
-                if let error = error {
-                    print("❌ NSFileCoordinator error: \(error)")
+                    continuation.resume(returning: result)
+                } catch {
+                    print("❌ Failed to read FLAC metadata blocks for \(url.lastPathComponent): \(error)")
                     continuation.resume(throwing: error)
-                } else if let coordinatedError = coordinatedError {
-                    continuation.resume(throwing: coordinatedError)
-                } else if let data = coordinatedData {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(throwing: AudioParseError.fileNotReadable)
                 }
             }
         }
-        
-        if data.count < 42 {
-            throw AudioParseError.invalidFile
-        }
-        
-        var offset = 4
-        
-        while offset < data.count {
-            let blockHeader = data[offset]
-            let isLast = (blockHeader & 0x80) != 0
-            let blockType = blockHeader & 0x7F
-            
-            offset += 1
-            
-            guard offset + 3 <= data.count else { break }
-            
-            let blockSize = Int(data[offset]) << 16 | Int(data[offset + 1]) << 8 | Int(data[offset + 2])
-            offset += 3
-            
-            if blockType == 0 {
-                if offset + 18 <= data.count {
-                    sampleRate = Int(data[offset + 10]) << 12 | Int(data[offset + 11]) << 4 | Int(data[offset + 12]) >> 4
-                    channels = Int((data[offset + 12] >> 1) & 0x07) + 1
-                    bitDepth = Int(((data[offset + 12] & 0x01) << 4) | (data[offset + 13] >> 4)) + 1
-                    
-                    let totalSamples = UInt64(data[offset + 13] & 0x0F) << 32 |
-                                      UInt64(data[offset + 14]) << 24 |
-                                      UInt64(data[offset + 15]) << 16 |
-                                      UInt64(data[offset + 16]) << 8 |
-                                      UInt64(data[offset + 17])
-                    
-                    if sampleRate! > 0 {
-                        durationMs = Int((totalSamples * 1000) / UInt64(sampleRate!))
-                    }
-                }
-            } else if blockType == 4 {
-                let commentData = data.subdata(in: offset..<min(offset + blockSize, data.count))
-                let metadata = parseVorbisComments(commentData)
-                
-                title = metadata["TITLE"]
-                artist = metadata["ARTIST"] ?? metadata["ARTISTE"]
-                album = metadata["ALBUM"]
-                // ALBUMARTIST is the common spelling; some taggers write it
-                // with a space or an underscore, and Apple Music and TagLib
-                // players read those too (issue #118).
-                albumArtist = metadata["ALBUMARTIST"] ?? metadata["ALBUM ARTIST"] ?? metadata["ALBUM_ARTIST"]
-                isCompilation = metadata["COMPILATION"].map(Self.isCompilationFlag) ?? false
-                
-                // "1/12" for TRACKNUMBER/DISCNUMBER and a full "2024-05-01"
-                // for DATE are all ordinary in Vorbis comments; handing them
-                // straight to Int() returned nil and dropped the value.
-                if let trackStr = metadata["TRACKNUMBER"] {
-                    trackNumber = parseSlashSeparatedNumber(trackStr)
-                }
-                if let discStr = metadata["DISCNUMBER"] {
-                    discNumber = parseSlashSeparatedNumber(discStr)
-                }
-                if let dateStr = metadata["DATE"] ?? metadata["YEAR"] {
-                    year = parseYear(dateStr)
-                }
-                genre = metadata["GENRE"]
-                // BPM is the de facto field name; TEMPO is what some taggers
-                // (and the MusicBrainz mapping for older files) write instead.
-                if let bpmStr = metadata["BPM"] ?? metadata["TEMPO"] {
-                    bpm = parseBPM(bpmStr)
-                }
-                
-                if let gainStr = metadata["REPLAYGAIN_TRACK_GAIN"] {
-                    replaygainTrackGain = parseReplayGain(gainStr)
-                }
-                if let gainStr = metadata["REPLAYGAIN_ALBUM_GAIN"] {
-                    replaygainAlbumGain = parseReplayGain(gainStr)
-                }
-                if let peakStr = metadata["REPLAYGAIN_TRACK_PEAK"] {
-                    replaygainTrackPeak = Double(peakStr)
-                }
-                if let peakStr = metadata["REPLAYGAIN_ALBUM_PEAK"] {
-                    replaygainAlbumPeak = Double(peakStr)
-                }
-            } else if blockType == 6 {
-                // PICTURE block - embedded artwork
-                hasEmbeddedArt = true
+
+        if let streamInfo = blocks.streamInfo, streamInfo.count >= 18 {
+            let parsedSampleRate = Int(streamInfo[10]) << 12 | Int(streamInfo[11]) << 4 | Int(streamInfo[12]) >> 4
+            sampleRate = parsedSampleRate
+            channels = Int((streamInfo[12] >> 1) & 0x07) + 1
+            bitDepth = Int(((streamInfo[12] & 0x01) << 4) | (streamInfo[13] >> 4)) + 1
+
+            let totalSamples = UInt64(streamInfo[13] & 0x0F) << 32 |
+                              UInt64(streamInfo[14]) << 24 |
+                              UInt64(streamInfo[15]) << 16 |
+                              UInt64(streamInfo[16]) << 8 |
+                              UInt64(streamInfo[17])
+
+            if parsedSampleRate > 0 {
+                durationMs = Int((totalSamples * 1000) / UInt64(parsedSampleRate))
             }
-            
-            offset += blockSize
-            
-            if isLast { break }
         }
+
+        if let commentData = blocks.vorbisComment {
+            let metadata = parseVorbisComments(commentData)
+
+            title = metadata["TITLE"]
+            artist = metadata["ARTIST"] ?? metadata["ARTISTE"]
+            album = metadata["ALBUM"]
+            // ALBUMARTIST is the common spelling; some taggers write it
+            // with a space or an underscore, and Apple Music and TagLib
+            // players read those too (issue #118).
+            albumArtist = metadata["ALBUMARTIST"] ?? metadata["ALBUM ARTIST"] ?? metadata["ALBUM_ARTIST"]
+            isCompilation = metadata["COMPILATION"].map(Self.isCompilationFlag) ?? false
+
+            if let trackStr = metadata["TRACKNUMBER"] {
+                trackNumber = parseSlashSeparatedNumber(trackStr)
+            }
+            if let discStr = metadata["DISCNUMBER"] {
+                discNumber = parseSlashSeparatedNumber(discStr)
+            }
+            if let dateStr = metadata["DATE"] ?? metadata["YEAR"] {
+                year = parseYear(dateStr)
+            }
+            genre = metadata["GENRE"]
+            if let bpmStr = metadata["BPM"] ?? metadata["TEMPO"] {
+                bpm = parseBPM(bpmStr)
+            }
+
+            if let gainStr = metadata["REPLAYGAIN_TRACK_GAIN"] {
+                replaygainTrackGain = parseReplayGain(gainStr)
+            }
+            if let gainStr = metadata["REPLAYGAIN_ALBUM_GAIN"] {
+                replaygainAlbumGain = parseReplayGain(gainStr)
+            }
+            if let peakStr = metadata["REPLAYGAIN_TRACK_PEAK"] {
+                replaygainTrackPeak = Double(peakStr)
+            }
+            if let peakStr = metadata["REPLAYGAIN_ALBUM_PEAK"] {
+                replaygainAlbumPeak = Double(peakStr)
+            }
+        }
+
+        hasEmbeddedArt = blocks.hasEmbeddedArt
         
         return AudioMetadata(
             title: title,
@@ -4905,61 +5091,10 @@ class AudioMetadataParser {
 
     // Extract metadata from DSF file using DSF format specification and ID3v2 tags
     private static func extractDSFMetadata(from url: URL) async throws -> (title: String?, artist: String?, album: String?, albumArtist: String?, trackNumber: Int?, discNumber: Int?, year: Int?, hasEmbeddedArt: Bool, sampleRate: Int, channels: Int, genre: String?, bpm: Double?) {
+        // Read only the tiny DSF header + trailing ID3v2 tag via FileHandle
+        // instead of memory-mapping the entire DSD file.
+        let header = try AudioFileHeaderReader.readDSFHeaderAndID3(from: url)
 
-        // Add memory safety check - avoid large file loading during startup if low memory
-        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        if fileSize > 50_000_000 { // Skip files larger than 50MB to prevent memory pressure
-            print("⚠️ Skipping large DSF file during startup: \(url.lastPathComponent) (\(fileSize) bytes)")
-            return (nil, nil, nil, nil, nil, nil, nil, false, 0, 0, nil, nil)
-        }
-
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
-
-        // Validate DSF signature: 'D', 'S', 'D', ' ' (includes 1 space)
-        guard data.count >= 28,
-              data[0] == 0x44, data[1] == 0x53, data[2] == 0x44, data[3] == 0x20 else {
-            throw AudioParseError.unsupportedFormat
-        }
-
-        // Read DSF header (little-endian) with safe byte-by-byte reading
-        let chunkSize = readLittleEndianUInt64(from: data, offset: 4)
-        let totalFileSize = readLittleEndianUInt64(from: data, offset: 12)
-        let metadataPointer = readLittleEndianUInt64(from: data, offset: 20)
-
-        print("📊 DSF Header Analysis for \(url.lastPathComponent):")
-        print("   Chunk Size: \(chunkSize)")
-        print("   Total File Size: \(totalFileSize)")
-        print("   Metadata Pointer: \(metadataPointer)")
-
-        // Parse format chunk to get sample rate and channels
-        var sampleRate = 0
-        var channels = 0
-
-        // Look for fmt chunk after DSD chunk (at offset 28)
-        if data.count >= 52 &&
-           data[28] == 0x66 && data[29] == 0x6D && data[30] == 0x74 && data[31] == 0x20 { // "fmt "
-
-            let fmtChunkSize = readLittleEndianUInt64(from: data, offset: 32)
-
-            if fmtChunkSize >= 52 {
-                let formatVersion = readLittleEndianUInt32(from: data, offset: 40)
-                let formatId = readLittleEndianUInt32(from: data, offset: 44)
-                let channelType = readLittleEndianUInt32(from: data, offset: 48)
-                let channelNum = readLittleEndianUInt32(from: data, offset: 52)
-                let sampleFrequency = readLittleEndianUInt32(from: data, offset: 56)
-
-                sampleRate = Int(sampleFrequency)
-                channels = Int(channelNum)
-
-                print("   Format Version: \(formatVersion)")
-                print("   Format ID: \(formatId)")
-                print("   Channel Type: \(channelType)")
-                print("   Channels: \(channels)")
-                print("   Sample Rate: \(sampleRate) Hz")
-            }
-        }
-
-        // Parse ID3v2 metadata if metadata pointer is valid
         var title: String?
         var artist: String?
         var album: String?
@@ -4971,29 +5106,18 @@ class AudioMetadataParser {
         var genre: String?
         var bpm: Double?
 
-        if metadataPointer > 0 && metadataPointer < data.count {
-            let metadataOffset = Int(metadataPointer)
-
-            // Check for ID3v2 signature at metadata pointer
-            if data.count >= metadataOffset + 10 &&
-               data[metadataOffset] == 0x49 && data[metadataOffset + 1] == 0x44 && data[metadataOffset + 2] == 0x33 { // "ID3"
-
-                print("🏷️ Found ID3v2 tag at offset \(metadataOffset)")
-
-                let id3Data = data.subdata(in: metadataOffset..<data.count)
-                let parsedTags = parseID3v2Tags(from: id3Data)
-
-                title = parsedTags.title
-                artist = parsedTags.artist
-                album = parsedTags.album
-                albumArtist = parsedTags.albumArtist
-                trackNumber = parsedTags.trackNumber
-                discNumber = parsedTags.discNumber
-                year = parsedTags.year
-                hasEmbeddedArt = parsedTags.hasArtwork
-                genre = parsedTags.genre
-                bpm = parsedTags.bpm
-            }
+        if let id3Data = header.id3Data {
+            let parsedTags = parseID3v2Tags(from: id3Data)
+            title = parsedTags.title
+            artist = parsedTags.artist
+            album = parsedTags.album
+            albumArtist = parsedTags.albumArtist
+            trackNumber = parsedTags.trackNumber
+            discNumber = parsedTags.discNumber
+            year = parsedTags.year
+            hasEmbeddedArt = parsedTags.hasArtwork
+            genre = parsedTags.genre
+            bpm = parsedTags.bpm
         }
 
         return (
@@ -5005,8 +5129,8 @@ class AudioMetadataParser {
             discNumber: discNumber,
             year: year,
             hasEmbeddedArt: hasEmbeddedArt,
-            sampleRate: sampleRate,
-            channels: channels,
+            sampleRate: header.sampleRate,
+            channels: header.channels,
             genre: genre,
             bpm: bpm
         )
@@ -5235,4 +5359,251 @@ enum AudioParseError: Error {
     /// Distinct from a parse failure: callers skip the file without recording
     /// a scan failure, so the scan still completes successfully.
     case unplayableFormat
+}
+
+/// Bounded `FileHandle`-based readers for audio metadata/artwork headers.
+///
+/// Using `Data(contentsOf:, options: .mappedIfSafe)` on iCloud / FileProvider
+/// audio files risks both SIGBUS crashes (if the provider replaces or evicts a
+/// mapped file) and Jetsam OOM kills (when Foundation falls back to loading an
+/// entire 50-500 MB FLAC/DSD file into heap RAM). Reading only the header or
+/// tag blocks keeps memory usage bounded and stays completely inside any
+/// `NSFileCoordinator` scope.
+enum AudioFileHeaderReader {
+    struct FLACHeaderBlocks: Sendable {
+        let streamInfo: Data?
+        let vorbisComment: Data?
+        let pictureBlock: Data?
+        let hasEmbeddedArt: Bool
+    }
+
+    struct DSFHeaderInfo: Sendable {
+        let sampleRate: Int
+        let channels: Int
+        let id3Data: Data?
+    }
+
+    static func readCoordinated<T>(at url: URL, _ body: (URL) throws -> T) throws -> T {
+        var coordinationError: NSError?
+        var bodyResult: Result<T, Error>?
+        let coordinator = NSFileCoordinator()
+
+        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readingURL in
+            bodyResult = Result { try body(readingURL) }
+        }
+
+        if let coordinationError {
+            throw coordinationError
+        }
+        guard let bodyResult else {
+            throw AudioParseError.fileNotReadable
+        }
+        return try bodyResult.get()
+    }
+
+    static func readPrefix(of url: URL, maxBytes: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: maxBytes) ?? Data()
+    }
+
+    static func readTail(of url: URL, maxBytes: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let fileSize = try handle.seekToEnd()
+        let toRead = min(fileSize, UInt64(maxBytes))
+        guard toRead > 0 else { return Data() }
+        try handle.seek(toOffset: fileSize - toRead)
+        return try handle.read(upToCount: Int(toRead)) ?? Data()
+    }
+
+    static func readFLACMetadataBlocks(
+        from url: URL,
+        includePicture: Bool,
+        maxVorbisBytes: Int = 4 * 1024 * 1024,
+        maxPictureBytes: Int = 25 * 1024 * 1024
+    ) throws -> FLACHeaderBlocks {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+        guard fileSize >= 42 else { throw AudioParseError.invalidFile }
+        try handle.seek(toOffset: 0)
+
+        guard let sig = try handle.read(upToCount: 4), sig.count == 4 else {
+            throw AudioParseError.invalidFile
+        }
+
+        var currentOffset: UInt64 = 4
+        if sig[0] == 0x49 && sig[1] == 0x44 && sig[2] == 0x33 { // "ID3" prefix before fLaC
+            guard let id3Rest = try handle.read(upToCount: 6), id3Rest.count == 6 else {
+                throw AudioParseError.invalidFile
+            }
+            let tagSize = UInt64(
+                (UInt32(id3Rest[2]) << 21) |
+                (UInt32(id3Rest[3]) << 14) |
+                (UInt32(id3Rest[4]) << 7) |
+                UInt32(id3Rest[5])
+            )
+            let flacOffset = 10 + tagSize
+            guard flacOffset + 4 <= fileSize else { throw AudioParseError.invalidFile }
+            try handle.seek(toOffset: flacOffset)
+            guard let flacSig = try handle.read(upToCount: 4),
+                  flacSig == Data([0x66, 0x4C, 0x61, 0x43]) else {
+                throw AudioParseError.invalidFile
+            }
+            currentOffset = flacOffset + 4
+        } else if sig != Data([0x66, 0x4C, 0x61, 0x43]) { // "fLaC"
+            throw AudioParseError.invalidFile
+        }
+
+        var streamInfo: Data?
+        var vorbisComment: Data?
+        var pictureBlock: Data?
+        var hasEmbeddedArt = false
+
+        // Safety bound against malformed loops
+        var blockCount = 0
+        while currentOffset + 4 <= fileSize && blockCount < 512 {
+            blockCount += 1
+            guard let header = try handle.read(upToCount: 4), header.count == 4 else { break }
+            currentOffset += 4
+
+            let isLast = (header[0] & 0x80) != 0
+            let blockType = header[0] & 0x7F
+            let blockSize = Int(header[1]) << 16 | Int(header[2]) << 8 | Int(header[3])
+
+            let nextOffset = currentOffset + UInt64(blockSize)
+            guard nextOffset <= fileSize else { break }
+
+            if blockType == 0 && streamInfo == nil && blockSize >= 18 && blockSize <= 1024 {
+                streamInfo = try handle.read(upToCount: blockSize)
+            } else if blockType == 4 && vorbisComment == nil && blockSize > 0 && blockSize <= maxVorbisBytes {
+                vorbisComment = try handle.read(upToCount: blockSize)
+            } else if blockType == 6 {
+                hasEmbeddedArt = true
+                if includePicture && pictureBlock == nil && blockSize > 0 && blockSize <= maxPictureBytes {
+                    pictureBlock = try handle.read(upToCount: blockSize)
+                } else {
+                    try handle.seek(toOffset: nextOffset)
+                }
+            } else {
+                try handle.seek(toOffset: nextOffset)
+            }
+
+            currentOffset = nextOffset
+            if isLast { break }
+        }
+
+        return FLACHeaderBlocks(
+            streamInfo: streamInfo,
+            vorbisComment: vorbisComment,
+            pictureBlock: pictureBlock,
+            hasEmbeddedArt: hasEmbeddedArt
+        )
+    }
+
+    static func readID3v2Tag(
+        from url: URL,
+        maxBytes: Int = 25 * 1024 * 1024
+    ) throws -> Data? {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        guard let header = try handle.read(upToCount: 10), header.count == 10 else { return nil }
+        guard header[0] == 0x49, header[1] == 0x44, header[2] == 0x33 else { return nil } // "ID3"
+
+        let tagSize = Int(
+            (UInt32(header[6]) << 21) |
+            (UInt32(header[7]) << 14) |
+            (UInt32(header[8]) << 7) |
+            UInt32(header[9])
+        )
+        let bodySize = min(max(tagSize, 0), max(0, maxBytes - 10))
+        var full = Data()
+        full.reserveCapacity(10 + bodySize)
+        full.append(header)
+        if bodySize > 0, let body = try handle.read(upToCount: bodySize) {
+            full.append(body)
+        }
+        return full
+    }
+
+    static func readDSFHeaderAndID3(
+        from url: URL,
+        maxID3Bytes: Int = 25 * 1024 * 1024
+    ) throws -> DSFHeaderInfo {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+        guard fileSize >= 28 else { throw AudioParseError.unsupportedFormat }
+        try handle.seek(toOffset: 0)
+
+        guard let header = try handle.read(upToCount: 92), header.count >= 28 else {
+            throw AudioParseError.unsupportedFormat
+        }
+        guard header[0] == 0x44, header[1] == 0x53, header[2] == 0x44, header[3] == 0x20 else { // "DSD "
+            throw AudioParseError.unsupportedFormat
+        }
+
+        let metadataPointer = readLittleEndianUInt64(header, offset: 20)
+        var sampleRate = 0
+        var channels = 0
+
+        if header.count >= 60,
+           header[28] == 0x66, header[29] == 0x6D, header[30] == 0x74, header[31] == 0x20 { // "fmt "
+            let fmtChunkSize = readLittleEndianUInt64(header, offset: 32)
+            if fmtChunkSize >= 52 {
+                channels = Int(readLittleEndianUInt32(header, offset: 52))
+                sampleRate = Int(readLittleEndianUInt32(header, offset: 56))
+            }
+        }
+
+        var id3Data: Data?
+        if metadataPointer > 0 && metadataPointer + 10 <= fileSize {
+            try handle.seek(toOffset: metadataPointer)
+            if let id3Header = try handle.read(upToCount: 10),
+               id3Header.count == 10,
+               id3Header[0] == 0x49, id3Header[1] == 0x44, id3Header[2] == 0x33 { // "ID3"
+                let tagSize = Int(
+                    (UInt32(id3Header[6]) << 21) |
+                    (UInt32(id3Header[7]) << 14) |
+                    (UInt32(id3Header[8]) << 7) |
+                    UInt32(id3Header[9])
+                )
+                let remaining = Int(min(fileSize - (metadataPointer + 10), UInt64(maxID3Bytes)))
+                let bodySize = min(max(tagSize, 0), max(0, remaining))
+                var tag = Data()
+                tag.reserveCapacity(10 + bodySize)
+                tag.append(id3Header)
+                if bodySize > 0, let body = try handle.read(upToCount: bodySize) {
+                    tag.append(body)
+                }
+                id3Data = tag
+            }
+        }
+
+        return DSFHeaderInfo(sampleRate: sampleRate, channels: channels, id3Data: id3Data)
+    }
+
+    private static func readLittleEndianUInt64(_ data: Data, offset: Int) -> UInt64 {
+        guard offset >= 0 && offset + 8 <= data.count else { return 0 }
+        return UInt64(data[offset]) |
+            (UInt64(data[offset + 1]) << 8) |
+            (UInt64(data[offset + 2]) << 16) |
+            (UInt64(data[offset + 3]) << 24) |
+            (UInt64(data[offset + 4]) << 32) |
+            (UInt64(data[offset + 5]) << 40) |
+            (UInt64(data[offset + 6]) << 48) |
+            (UInt64(data[offset + 7]) << 56)
+    }
+
+    private static func readLittleEndianUInt32(_ data: Data, offset: Int) -> UInt32 {
+        guard offset >= 0 && offset + 4 <= data.count else { return 0 }
+        return UInt32(data[offset]) |
+            (UInt32(data[offset + 1]) << 8) |
+            (UInt32(data[offset + 2]) << 16) |
+            (UInt32(data[offset + 3]) << 24)
+    }
 }

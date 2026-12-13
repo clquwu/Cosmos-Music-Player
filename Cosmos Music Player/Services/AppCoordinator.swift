@@ -175,6 +175,14 @@ class AppCoordinator: ObservableObject {
             await playerEngine.ensureSavedStateRestored()
         }
 
+        // When launch skips auto-scanning (the default daily cooldown), the
+        // database already holds the library, so playlist edits made during
+        // this session should sync to local/iCloud backups and the widget
+        // rather than being dropped behind `hasCompletedInitialIndexing`.
+        if !shouldAutoScan {
+            hasCompletedInitialIndexing = true
+        }
+
         // Notices songs deleted from iCloud Drive / Documents without waiting
         // for the next scheduled scan (which may be a day or a week away).
         ICloudDeletionMonitor.shared.activate()
@@ -348,8 +356,8 @@ class AppCoordinator: ObservableObject {
             .sink { [weak self] _ in
                 Task { @MainActor in
                     print("🎨 Background color changed - updating widget theme")
-                    // Update playlist widget colors
-                    self?.syncPlaylistsToCloud()
+                    // Update playlist widget colors without rewriting iCloud JSONs
+                    self?.refreshWidgetPlaylists()
                     // Update now playing widget color
                     self?.playerEngine.updateWidgetData()
                 }
@@ -386,17 +394,16 @@ class AppCoordinator: ObservableObject {
         postIndexMaintenanceTask = nil
 
         do {
-            let favorites = try databaseManager.getFavorites()
-
-            // Only save to iCloud if we actually have favorites AND initial sync is completed
-            // This prevents overwriting existing iCloud favorites with an empty array during startup
-            if !favorites.isEmpty && isInitialSyncCompleted {
-                try stateManager.saveFavorites(favorites)
-                print("Saved \(favorites.count) favorites to iCloud")
-            } else if !isInitialSyncCompleted {
-                print("Skipping iCloud save - initial sync not completed yet")
+            // Merge iCloud favorites before writing back so external edits
+            // (e.g. from a Mac) are never overwritten after a scan (issue #121).
+            if isiCloudAvailable && iCloudStatus == .available {
+                await syncFavorites()
             } else {
-                print("Skipping iCloud save - no favorites to save (prevents overwriting existing iCloud data)")
+                let favorites = try databaseManager.getFavorites()
+                if !favorites.isEmpty && isInitialSyncCompleted {
+                    try stateManager.saveFavorites(favorites)
+                    print("Saved \(favorites.count) favorites locally")
+                }
             }
 
             // Restore playlists from iCloud after indexing is complete
@@ -412,19 +419,35 @@ class AppCoordinator: ObservableObject {
                 print("⚠️ Failed to deduplicate playlist items: \(error)")
             }
 
-            // Clean up orphaned playlist items
-            do {
-                try databaseManager.cleanupOrphanedPlaylistItems()
-            } catch {
-                print("⚠️ Failed to cleanup orphaned playlist items: \(error)")
+            let hasPendingDownloads = libraryIndexer.lastCompletedScanHadPendingDownloads
+
+            // Clean up orphaned playlist items only when the scan completed
+            // cleanly with no pending iCloud downloads; otherwise tracks still
+            // downloading (not yet in the track table) would be stripped from
+            // playlists.
+            if allowDestructiveMaintenance && !hasPendingDownloads {
+                do {
+                    try databaseManager.cleanupOrphanedPlaylistItems()
+                } catch {
+                    print("⚠️ Failed to cleanup orphaned playlist items: \(error)")
+                }
+            } else {
+                print("🛡️ Skipping orphaned playlist item cleanup - scan incomplete or downloads still pending")
             }
 
             // Mark initial indexing as complete
             hasCompletedInitialIndexing = true
             print("✅ Initial indexing completed - playlist sync enabled")
 
-            // Update widget with playlists
-            syncPlaylistsToCloud()
+            // Update iCloud/local playlist backups only when the library scan
+            // was complete; on partial/pending scans, refresh the widget only
+            // so cloud playlist backups are not overwritten with missing tracks.
+            if allowDestructiveMaintenance && !hasPendingDownloads {
+                syncPlaylistsToCloud()
+            } else {
+                let playlists = (try? databaseManager.getAllPlaylists()) ?? []
+                await updateWidgetPlaylists(playlists: playlists)
+            }
 
             // Run heavier, potentially destructive maintenance only after a
             // clean scan. A failed or partial generation still restores cloud
@@ -512,6 +535,7 @@ class AppCoordinator: ObservableObject {
         // is pruned by age rather than by liveness.
         await DiscogsAPIService.shared.purgeExpiredDiskCache()
         await HybridMusicAPIService.shared.purgeExpiredDiskCache()
+        await SpotifyAPIService.shared.purgeExpiredDiskCache()
     }
     
     // Creating the container folder and writing the placeholder files are
@@ -551,12 +575,11 @@ class AppCoordinator: ObservableObject {
             print("🔄 Starting playlist restoration from iCloud...")
             let playlistStates = try stateManager.getAllPlaylists()
             print("📂 Found \(playlistStates.count) playlists in iCloud storage")
-            
-            for playlistState in playlistStates {
-                // Check if playlist already exists in database
-                let existingPlaylists = try databaseManager.getAllPlaylists()
+            let existingPlaylists = try databaseManager.getAllPlaylists()
+            var existingBySlug = Dictionary(uniqueKeysWithValues: existingPlaylists.map { ($0.slug, $0) })
 
-                if let existingPlaylist = existingPlaylists.first(where: { $0.slug == playlistState.slug }) {
+            for playlistState in playlistStates {
+                if let existingPlaylist = existingBySlug[playlistState.slug] {
                     // Playlist exists - sync tracks from cloud to database
                     print("🔄 Syncing existing playlist from cloud: \(playlistState.title)")
 
@@ -568,50 +591,69 @@ class AppCoordinator: ObservableObject {
                         continue
                     }
 
-                    // Get current tracks in database
-                    let currentItems = try databaseManager.getPlaylistItems(playlistId: playlistId)
-                    let currentTrackIds = Set(currentItems.map { $0.trackStableId })
-                    let cloudTrackIds = Set(playlistState.items.map { $0.trackId })
+                    let orderedCloudTrackIds = playlistState.items.map { $0.trackId }
+                    let existingTrackIds = Set(try databaseManager
+                        .getTracksByStableIds(orderedCloudTrackIds)
+                        .map { $0.stableId })
+                    let validCloudTrackIds = orderedCloudTrackIds.filter { existingTrackIds.contains($0) }
 
-                    // Only add tracks that are in cloud but not in database
-                    // This prevents removing tracks user added locally
-                    let tracksToAdd = cloudTrackIds.subtracting(currentTrackIds)
+                    // If the cloud file is strictly newer than the local DB row
+                    // (e.g. edited from a Mac), adopt its exact order, removals,
+                    // and title so external edits aren't overwritten (issue #121).
+                    let cloudUpdatedAt = Int64(playlistState.updatedAt.timeIntervalSince1970)
+                    let cloudIsNewer = cloudUpdatedAt > existingPlaylist.updatedAt
+                    let canReplaceSafely = playlistState.items.isEmpty || !validCloudTrackIds.isEmpty
 
-                    if !tracksToAdd.isEmpty {
-                        print("➕ Adding \(tracksToAdd.count) missing tracks from cloud to '\(playlistState.title)'")
-                        let trackIdsToAdd = Array(tracksToAdd)
-                        let existingTrackIds = Set(try databaseManager
-                            .getTracksByStableIds(trackIdsToAdd)
-                            .map { $0.stableId })
-
-                        for trackId in trackIdsToAdd {
-                            if existingTrackIds.contains(trackId) {
-                                try databaseManager.addToPlaylist(playlistId: playlistId, trackStableId: trackId)
-                                print("✅ Added track to playlist: \(trackId)")
-                            } else {
-                                print("⚠️ Track not found in database: \(trackId)")
-                            }
-                        }
+                    if cloudIsNewer && canReplaceSafely {
+                        try databaseManager.replacePlaylistFromCloud(
+                            playlistId: playlistId,
+                            title: playlistState.title,
+                            updatedAt: cloudUpdatedAt,
+                            trackStableIds: validCloudTrackIds
+                        )
+                        print("☁️ Applied newer cloud playlist '\(playlistState.title)' (\(validCloudTrackIds.count) tracks)")
                     } else {
-                        print("✅ Playlist '\(playlistState.title)' is already in sync")
+                        // Local DB is same age or newer - append missing cloud tracks in order
+                        let currentItems = try databaseManager.getPlaylistItems(playlistId: playlistId)
+                        let currentTrackIds = Set(currentItems.map { $0.trackStableId })
+                        let tracksToAdd = validCloudTrackIds.filter { !currentTrackIds.contains($0) }
+
+                        if !tracksToAdd.isEmpty {
+                            print("➕ Adding \(tracksToAdd.count) missing tracks from cloud to '\(playlistState.title)'")
+                            for trackId in tracksToAdd {
+                                try databaseManager.addToPlaylist(playlistId: playlistId, trackStableId: trackId)
+                            }
+                        } else {
+                            print("✅ Playlist '\(playlistState.title)' is already in sync")
+                        }
                     }
                 } else {
-                    // Playlist doesn't exist - create it
+                    let orderedCloudTrackIds = playlistState.items.map { $0.trackId }
+                    let existingTrackIds = Set(try databaseManager
+                        .getTracksByStableIds(orderedCloudTrackIds)
+                        .map { $0.stableId })
+                    let validCloudTrackIds = orderedCloudTrackIds.filter { existingTrackIds.contains($0) }
+
+                    // Avoid creating an empty zombie playlist when none of the
+                    // cloud file's tracks exist in the local library yet (issue #130).
+                    if !orderedCloudTrackIds.isEmpty && validCloudTrackIds.isEmpty {
+                        print("⏭️ Deferring restore of '\(playlistState.title)' - none of its \(orderedCloudTrackIds.count) tracks are in the library yet")
+                        continue
+                    }
+
                     print("➕ Restoring new playlist: \(playlistState.title)")
                     let playlist = try databaseManager.createPlaylist(title: playlistState.title)
+                    existingBySlug[playlist.slug] = playlist
 
-                    // Add tracks to playlist if they exist in the database
                     guard let playlistId = playlist.id else { continue }
-
-                    let cloudTrackIds = playlistState.items.map { $0.trackId }
-                    let existingTrackIds = Set(try databaseManager
-                        .getTracksByStableIds(cloudTrackIds)
-                        .map { $0.stableId })
-
-                    for trackId in cloudTrackIds where existingTrackIds.contains(trackId) {
-                        try databaseManager.addToPlaylist(playlistId: playlistId, trackStableId: trackId)
-                        print("✅ Added track to playlist: \(trackId)")
-                    }
+                    let cloudUpdatedAt = Int64(playlistState.updatedAt.timeIntervalSince1970)
+                    try databaseManager.replacePlaylistFromCloud(
+                        playlistId: playlistId,
+                        title: playlistState.title,
+                        updatedAt: cloudUpdatedAt,
+                        trackStableIds: validCloudTrackIds
+                    )
+                    print("✅ Restored playlist '\(playlistState.title)' with \(validCloudTrackIds.count) tracks")
                 }
             }
             print("✅ Playlist restoration completed")
@@ -854,13 +896,30 @@ class AppCoordinator: ObservableObject {
         
         // Delete from iCloud and local storage
         try stateManager.deletePlaylist(slug: playlistSlug)
+
+        // Remove any custom cover stored in the shared app-group container
+        if let customPath = playlist.customCoverImagePath,
+           !customPath.isEmpty,
+           let containerURL = FileManager.default.containerURL(
+               forSecurityApplicationGroupIdentifier: "group.dev.clq.Cosmos-Music-Player"
+           ) {
+            try? FileManager.default.removeItem(at: containerURL.appendingPathComponent(customPath))
+        }
+
+        // Refresh widgets and notify all screens (Home, Library, Playlists)
+        syncPlaylistsToCloud()
+        NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
         
         print("✅ Playlist '\(playlist.title)' deleted from database and cloud storage")
     }
 
     func renamePlaylist(playlistId: Int64, newTitle: String) throws {
-        try databaseManager.renamePlaylist(playlistId: playlistId, newTitle: newTitle)
-        print("✅ Playlist renamed to '\(newTitle)'")
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try databaseManager.renamePlaylist(playlistId: playlistId, newTitle: trimmed)
+        syncPlaylistsToCloud()
+        NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+        print("✅ Playlist renamed to '\(trimmed)'")
     }
 
     func updatePlaylistAccessed(playlistId: Int64) throws {
@@ -869,30 +928,46 @@ class AppCoordinator: ObservableObject {
     
     func updatePlaylistLastPlayed(playlistId: Int64) throws {
         try databaseManager.updatePlaylistLastPlayed(playlistId: playlistId)
-        // Update widget to show most recently played playlists
-        syncPlaylistsToCloud()
+        // Refresh widget ordering without rewriting iCloud playlist JSON files
+        refreshWidgetPlaylists()
+    }
+
+    private func refreshWidgetPlaylists() {
+        Task { @MainActor in
+            let playlists = (try? databaseManager.getAllPlaylists()) ?? []
+            await updateWidgetPlaylists(playlists: playlists)
+        }
     }
     
     private var isSyncingPlaylists = false
+    private var needsPlaylistResync = false
     private var hasCompletedInitialIndexing = false
 
     private func syncPlaylistsToCloud() {
         Task { @MainActor in
-            // Prevent concurrent sync operations
-            guard !isSyncingPlaylists else {
-                print("⏭️ Skipping playlist sync - already in progress")
-                return
-            }
-
-            // Safety: Don't sync until initial indexing is complete
-            // This prevents overwriting cloud data with incomplete local data
+            // Safety: Don't sync until initial indexing is complete (or skipped
+            // on a cooldown launch where the library is already indexed).
             guard hasCompletedInitialIndexing else {
                 print("⏳ Skipping playlist sync - waiting for initial indexing to complete")
                 return
             }
 
+            // Coalesce concurrent sync requests (e.g. bulk playlist adds)
+            // instead of dropping later edits while a sync is in flight.
+            guard !isSyncingPlaylists else {
+                needsPlaylistResync = true
+                print("⏭️ Coalescing playlist sync - will re-run after current pass")
+                return
+            }
+
             isSyncingPlaylists = true
-            defer { isSyncingPlaylists = false }
+            defer {
+                isSyncingPlaylists = false
+                if needsPlaylistResync {
+                    needsPlaylistResync = false
+                    syncPlaylistsToCloud()
+                }
+            }
 
             do {
                 let playlists = try databaseManager.getAllPlaylists()
@@ -903,53 +978,90 @@ class AppCoordinator: ObservableObject {
                 // refuse to overwrite the cloud copies. Computed once here
                 // rather than per playlist.
                 let libraryLooksUnreadable = ((try? databaseManager.getTrackCount()) ?? 0) == 0
+                let preserveUnindexedItems = libraryIndexer.lastCompletedScanHadPendingDownloads
 
-                // Sync to iCloud
+                struct PlaylistSyncSnapshot: Sendable {
+                    let slug: String
+                    let title: String
+                    let createdAt: Date
+                    let isFolderSynced: Bool
+                    let validTrackIds: [String]
+                }
+
+                var snapshots: [PlaylistSyncSnapshot] = []
                 for playlist in playlists {
                     guard let playlistId = playlist.id else { continue }
-
-                    // Get playlist items from database
                     let dbPlaylistItems = try databaseManager.getPlaylistItems(playlistId: playlistId)
-
-                    // Validate that tracks still exist before syncing
                     let orderedTrackIds = dbPlaylistItems.map { $0.trackStableId }
-                    let existingTrackIds = Set((try? databaseManager.getTracksByStableIds(orderedTrackIds).map { $0.stableId }) ?? [])
-                    let validItems = orderedTrackIds
-                        .filter { existingTrackIds.contains($0) }
-                        .map { ($0, Date()) }
-                    let stateItems = validItems
-
-                    // SAFETY CHECK: don't overwrite cloud data when the library
-                    // itself looks unreadable, which is the corruption case this
-                    // guard exists for.
-                    //
-                    // It used to trigger for ANY playlist that ended up empty,
-                    // which also covered the perfectly ordinary case of the user
-                    // deleting every track in a playlist. The cloud copy was then
-                    // pinned forever, still listing the deleted tracks, and was
-                    // re-mirrored into Documents/cosmos-playlists on each launch -
-                    // so the entries appeared to come back from the dead.
-                    // Scoping it to "the whole library is missing" keeps the
-                    // corruption protection while letting a genuinely emptied
-                    // playlist clear its cloud copy.
-                    if !playlist.isFolderSynced && stateItems.isEmpty && libraryLooksUnreadable {
-                        if let existingCloudPlaylist = try? stateManager.loadPlaylist(slug: playlist.slug),
-                           !existingCloudPlaylist.items.isEmpty {
-                            print("⚠️ Skipping sync for '\(playlist.title)' - library is empty but cloud has \(existingCloudPlaylist.items.count) tracks")
-                            print("🛡️ This prevents accidental data loss. The cloud version is preserved.")
-                            continue
-                        }
+                    let validTrackIds: [String]
+                    if preserveUnindexedItems {
+                        validTrackIds = orderedTrackIds
+                    } else {
+                        let existingTrackIds = Set((try? databaseManager.getTracksByStableIds(orderedTrackIds).map { $0.stableId }) ?? [])
+                        validTrackIds = orderedTrackIds.filter { existingTrackIds.contains($0) }
                     }
-
-                    let playlistState = PlaylistState(
+                    snapshots.append(PlaylistSyncSnapshot(
                         slug: playlist.slug,
                         title: playlist.title,
                         createdAt: Date(timeIntervalSince1970: TimeInterval(playlist.createdAt)),
-                        items: stateItems
-                    )
-                    try stateManager.savePlaylist(playlistState)
+                        isFolderSynced: playlist.isFolderSynced,
+                        validTrackIds: validTrackIds
+                    ))
                 }
-                print("✅ Playlists synced to iCloud with \(playlists.count) playlists")
+
+                // Perform coordinated iCloud reads/writes off the main actor.
+                let stateManager = self.stateManager
+                let writtenCount = try await Task.detached(priority: .utility) { () throws -> Int in
+                    var written = 0
+                    for snapshot in snapshots {
+                        var existingCloud: PlaylistState?
+                        do {
+                            existingCloud = try stateManager.loadPlaylist(slug: snapshot.slug)
+                        } catch StateManagerError.staleCloudCopy {
+                            print("🛡️ Skipping overwrite for '\(snapshot.title)' - newer iCloud copy has not finished downloading")
+                            continue
+                        } catch {
+                            existingCloud = nil
+                        }
+
+                        // SAFETY CHECK: don't overwrite cloud data when the library
+                        // itself looks unreadable.
+                        if !snapshot.isFolderSynced && snapshot.validTrackIds.isEmpty && libraryLooksUnreadable {
+                            if let existingCloud, !existingCloud.items.isEmpty {
+                                print("⚠️ Skipping sync for '\(snapshot.title)' - library is empty but cloud has \(existingCloud.items.count) tracks")
+                                continue
+                            }
+                        }
+
+                        // Skip rewriting unchanged cloud files so `addedAt` and
+                        // `updatedAt` timestamps stay intact and unnecessary
+                        // iCloud writes are avoided (issue #121).
+                        if let existingCloud,
+                           existingCloud.title == snapshot.title,
+                           existingCloud.items.map(\.trackId) == snapshot.validTrackIds {
+                            continue
+                        }
+
+                        // Preserve original addedAt dates for existing tracks.
+                        let existingAddedAt: [String: Date] = Dictionary(
+                            (existingCloud?.items ?? []).map { ($0.trackId, $0.addedAt) },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        let now = Date()
+                        let stateItems = snapshot.validTrackIds.map { ($0, existingAddedAt[$0] ?? now) }
+
+                        let playlistState = PlaylistState(
+                            slug: snapshot.slug,
+                            title: snapshot.title,
+                            createdAt: snapshot.createdAt,
+                            items: stateItems
+                        )
+                        try stateManager.savePlaylist(playlistState)
+                        written += 1
+                    }
+                    return written
+                }.value
+                print("✅ Playlists synced to iCloud (\(writtenCount)/\(playlists.count) updated)")
 
                 // Update widget playlist data with artwork
                 await updateWidgetPlaylists(playlists: playlists)

@@ -120,11 +120,12 @@ struct PlaylistImportMenuButton: View {
     }
 }
 
-/// The playlist page's "…" menu: Edit, and Export Playlist (.m3u8).
+/// The playlist page's "…" menu: Edit, Export Playlist (.m3u8), and Delete.
 struct PlaylistMoreMenu: View {
     let playlist: Playlist
     var hasSongs = true
     var onEdit: (() -> Void)?
+    var onDelete: (() -> Void)?
 
     var body: some View {
         Menu {
@@ -132,7 +133,6 @@ struct PlaylistMoreMenu: View {
                 Button(action: onEdit) {
                     Label(Localized.edit, systemImage: "pencil")
                 }
-                .disabled(!hasSongs)
             }
             if hasSongs, let playlistId = playlist.id {
                 ShareLink(
@@ -140,6 +140,12 @@ struct PlaylistMoreMenu: View {
                     preview: SharePreview(playlist.title, image: Image(systemName: "music.note.list"))
                 ) {
                     Label(Localized.exportPlaylistM3U8, systemImage: "square.and.arrow.up")
+                }
+            }
+            if let onDelete {
+                Divider()
+                Button(role: .destructive, action: onDelete) {
+                    Label(Localized.deletePlaylist, systemImage: "trash")
                 }
             }
         } label: {

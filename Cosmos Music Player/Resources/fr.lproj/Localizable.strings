@@ -439,6 +439,10 @@
 "queue_full_list_from_search_description" = "Lorsque vous lisez un morceau trouvé par recherche, mettre en file toute la liste d’origine plutôt que les seuls résultats.";
 "split_artists_on_comma" = "Séparer les artistes aux virgules";
 "split_artists_on_comma_description" = "Traiter « A, B » dans une étiquette d’artiste comme deux artistes. Désactivé par défaut, car les virgules figurent aussi dans des noms réels comme « Earth, Wind & Fire ».";
+"fetch_artist_info" = "Télécharger les informations des artistes";
+"fetch_artist_info_description" = "Récupérer automatiquement les photos et biographies des artistes depuis des sources en ligne. Lorsque cette option est désactivée, vos propres pochettes d’album sont utilisées à la place.";
+"show_mixes" = "Mix";
+"show_mixes_description" = "Crée automatiquement les mix Pour vous, Redécouvrir, de titre et de playlist à partir de votre bibliothèque et de votre historique d’écoute.";
 
 /* Localisation supplémentaire de l’interface */
 "playlist_cover" = "Pochette de la playlist";
@@ -884,10 +888,72 @@
 "playlist_import_unreadable" = "Le fichier n’a pas pu être lu.";
 "playlist_import_empty" = "Cette playlist ne contient aucune musique.";
 "playlist_importing" = "Import de la playlist…";
-"library_add_row_subtitle" = "Musiques, dossier ou playlist M3U";
+"library_add_row_subtitle" = "Fichiers, dossiers ou playlists";
 "settings_playback" = "Lecture";
 "settings_siri_history" = "Siri et historique";
 "settings_appearance_detail" = "Thème, couleur, arrière-plans";
 "settings_playback_detail" = "Égaliseur, volume, DSD, boutons du lecteur";
-"settings_library_detail" = "Dossiers, analyse, affichage";
+"settings_library_detail" = "Dossiers, analyse, mix, affichage";
 "settings_siri_history_detail" = "Commandes vocales, historique d’écoute";
+
+"lyrics_source_format" = "Source : %@";
+"lyrics_sources" = "Sources de paroles";
+"lyrics_sources_priority" = "Sources en ligne";
+"lyrics_sources_footer" = "Les paroles intégrées et les fichiers .lrc à côté de vos morceaux sont toujours utilisés en premier. Les sources en ligne sont essayées dans cet ordre, en privilégiant les paroles synchronisées.";
+"lyrics_sources_reset_order" = "Réinitialiser l’ordre par défaut";
+"lyrics_clear_cache" = "Effacer le cache des paroles";
+"lyrics_clear_cache_confirm" = "Effacer le cache";
+"lyrics_clear_cache_message" = "Les paroles enregistrées seront supprimées et récupérées à nouveau lors de leur prochaine ouverture.";
+"lyrics_clear_cache_footer" = "Effacez le cache si vous souhaitez que les morceaux déjà enregistrés utilisent votre nouvel ordre de sources.";
+"lyrics_source_desc_lrclib" = "Base communautaire ouverte de paroles synchronisées et simples";
+"lyrics_source_desc_lyricsplus" = "Paroles synchronisées mot à mot et ligne par ligne";
+"lyrics_source_desc_lrcred" = "Catalogue LRC enrichi synchronisé mot à mot";
+"lyrics_source_desc_unison" = "Paroles synchronisées communautaires par Better Lyrics";
+"lyrics_source_desc_netease" = "Vaste catalogue international et asiatique";
+"lyrics_source_desc_qqmusic" = "Vaste catalogue international et asiatique";
+"lyrics_source_desc_kugou" = "Catalogue de secours de paroles synchronisées";
+"playback_speed" = "Vitesse de lecture";
+"show_playback_speed_button" = "Afficher le bouton de vitesse";
+"playback_speed_normal" = "Normale";
+"playback_speed_reset" = "Réinitialiser";
+"playback_speed_slower" = "Plus lent";
+"playback_speed_faster" = "Plus rapide";
+"playback_speed_spoken_format" = "%@ fois";
+"playback_speed_unavailable" = "Ce morceau est toujours lu à vitesse normale : le DSD envoyé à un DAC (DoP) et l’audio surround ne peuvent pas changer de vitesse.";
+
+
+/* Storage & Cache */
+"storage_and_cache" = "Stockage et cache";
+"settings_storage_detail" = "Pochettes, infos artistes, paroles en cache";
+"total_cached_data" = "Données en cache";
+"cache_categories" = "Éléments en cache";
+"cache_artwork" = "Pochettes d’album";
+"cache_artwork_desc" = "Pochettes extraites, rechargées depuis vos fichiers au besoin";
+"cache_artist_photos" = "Photos d’artistes";
+"cache_artist_photos_desc" = "Avatars d’artistes téléchargés";
+"cache_artist_metadata" = "Infos et biographies d’artistes";
+"cache_artist_metadata_desc" = "Profils d’artistes en ligne mis en cache";
+"cache_lyrics" = "Paroles";
+"cache_lyrics_desc" = "Paroles enregistrées et réglages de synchronisation";
+"cache_network_temp" = "Réseau et fichiers temporaires";
+"cache_network_temp_desc" = "Cache HTTP et exports temporaires";
+"clear_all_caches" = "Vider tous les caches";
+"clear_all_caches_message" = "Supprime les pochettes, photos et infos d’artistes, paroles et fichiers temporaires en cache. Vos fichiers audio, playlists, titres aimés et réglages ne seront pas affectés.";
+"cache_safety_footer" = "Vider le cache libère de l’espace sans toucher à vos fichiers audio, playlists, titres aimés, pochettes personnalisées ou réglages.";
+
+/* Remove from Library */
+"remove" = "Retirer";
+"remove_from_library" = "Retirer de la bibliothèque";
+"remove_from_library_confirmation" = "Retirer « %@ » de votre bibliothèque ? Le fichier audio restera sur le disque.";
+"remove_files_from_library_confirmation_message" = "Retirer %d morceau(x) de votre bibliothèque ? Les fichiers audio resteront sur le disque.";
+
+/* Cosmos Air */
+"interface_style" = "Style de l’interface";
+"style_expressive" = "Expressif";
+"style_clean" = "Épuré";
+"player_bg_halo" = "Halo";
+"air_pinned" = "Épinglés";
+"air_collections" = "Collections";
+"queue_position" = "%d sur %d";
+"expand_panel" = "Agrandir";
+"collapse_panel" = "Réduire";

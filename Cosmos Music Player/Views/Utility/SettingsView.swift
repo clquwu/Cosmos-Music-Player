@@ -9,9 +9,12 @@ struct SettingsView: View {
     @AppStorage(HaloStyle.motionKey) private var haloMotion = true
     @AppStorage(HaloStyle.miniKey) private var haloMini = false
     @AppStorage(HaloStyle.formKey) private var haloForm = 0
+    @AppStorage(CosmosInterfaceStyle.storageKey) private var interfaceStyle: CosmosInterfaceStyle = .expressive
     @AppStorage(PlayerBackgroundStyle.storageKey) private var playerBackground: PlayerBackgroundStyle = .deviceDefault
     @AppStorage(PlayerEngine.resumeOnCarPlayConnectKey) private var resumeOnCarPlayConnect = false
     @AppStorage(VolumeLevellingMode.storageKey) private var volumeLevelling: VolumeLevellingMode = .off
+    @AppStorage(HybridMusicAPIService.fetchArtistInfoKey) private var fetchArtistInfo = true
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
     @State private var showClearHistoryPrompt = false
     @State private var siriStatus = INPreferences.siriAuthorizationStatus()
     @AppStorage(SupportCosmos.reminderEnabledKey) private var supportReminder = true
@@ -30,7 +33,9 @@ struct SettingsView: View {
             let folderPlaylists = try DatabaseManager.shared.getAllFolderPlaylists()
             for playlist in folderPlaylists {
                 if let id = playlist.id {
-                    try DatabaseManager.shared.deletePlaylist(playlistId: id)
+                    // Delete through AppCoordinator so cloud/local JSON backups
+                    // are removed too and won't resurrect on the next scan (#130).
+                    try AppCoordinator.shared.deletePlaylist(playlistId: id)
                 }
             }
             print("🗑️ Deleted \(folderPlaylists.count) folder playlist(s) after disabling auto-creation")
@@ -53,6 +58,9 @@ struct SettingsView: View {
                     }
                     pageLink(Localized.librarySection, detail: Localized.settingsLibraryDetail, systemImage: "music.note.list", color: .orange) {
                         libraryPage
+                    }
+                    pageLink(Localized.storageAndCache, detail: Localized.settingsStorageDetail, systemImage: "internaldrive.fill", color: .teal) {
+                        StorageCacheSettingsView()
                     }
                     pageLink(Localized.settingsSiriHistory, detail: Localized.settingsSiriHistoryDetail, systemImage: "waveform", color: .purple) {
                         siriHistoryPage
@@ -169,6 +177,11 @@ struct SettingsView: View {
     private var appearancePage: some View {
         Form {
             Section {
+                Picker(Localized.interfaceStyle, selection: $interfaceStyle) {
+                    ForEach(CosmosInterfaceStyle.allCases) { style in
+                        Text(style.title).tag(style)
+                    }
+                }
                 Picker(Localized.appAppearance, selection: $deleteSettings.appearance) {
                     ForEach(AppearanceMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
@@ -292,8 +305,25 @@ struct SettingsView: View {
                         deleteSettings.save()
                     }
 
+                NavigationLink {
+                    LyricsSourcesSettingsView(deleteSettings: $deleteSettings)
+                } label: {
+                    HStack {
+                        Text(Localized.lyricsSources)
+                        Spacer()
+                        let enabled = deleteSettings.lyricsSources.filter(\.isEnabled).count
+                        Text("\(enabled)/\(deleteSettings.lyricsSources.count)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Toggle(Localized.showSleepTimerButton, isOn: $deleteSettings.showSleepTimerButton)
                     .onChange(of: deleteSettings.showSleepTimerButton) { _, _ in
+                        deleteSettings.save()
+                    }
+
+                Toggle(Localized.showPlaybackSpeedButton, isOn: $deleteSettings.showPlaybackSpeedButton)
+                    .onChange(of: deleteSettings.showPlaybackSpeedButton) { _, _ in
                         deleteSettings.save()
                     }
 
@@ -350,12 +380,27 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle(Localized.showMixes, isOn: $mixesEnabled)
+                    .onChange(of: mixesEnabled) { _, enabled in
+                        MixStore.shared.setEnabled(enabled)
+                    }
+            } footer: {
+                Text(Localized.showMixesDescription)
+            }
+
+            Section {
                 Toggle(Localized.splitArtistsOnComma, isOn: $deleteSettings.splitArtistsOnComma)
                     .onChange(of: deleteSettings.splitArtistsOnComma) { _, _ in
                         deleteSettings.save()
                     }
             } footer: {
                 Text(Localized.splitArtistsOnCommaDescription)
+            }
+
+            Section {
+                Toggle(Localized.fetchArtistInfo, isOn: $fetchArtistInfo)
+            } footer: {
+                Text(Localized.fetchArtistInfoDescription)
             }
 
             Section {
@@ -577,6 +622,195 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(color.name)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+}
+
+/// Lets the user switch online lyrics providers on/off and drag them into
+/// priority order. Embedded tags and sidecar `.lrc` files always come first.
+private struct LyricsSourcesSettingsView: View {
+    @Binding var deleteSettings: DeleteSettings
+    @State private var showClearCacheAlert = false
+
+    var body: some View {
+        List {
+            Section {
+                ForEach($deleteSettings.lyricsSources) { $item in
+                    Toggle(isOn: $item.isEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.source.displayName)
+                            Text(item.source.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .deleteDisabled(true)
+                    .onChange(of: item.isEnabled) { _, _ in
+                        deleteSettings.save()
+                    }
+                }
+                .onMove { from, to in
+                    deleteSettings.lyricsSources.move(fromOffsets: from, toOffset: to)
+                    deleteSettings.save()
+                }
+            } header: {
+                Text(Localized.lyricsSourcesPriority)
+            } footer: {
+                Text(Localized.lyricsSourcesFooter)
+            }
+
+            Section {
+                Button(Localized.lyricsSourcesResetOrder) {
+                    deleteSettings.lyricsSources = LyricsSourcePreference.defaultPreferences
+                    deleteSettings.save()
+                }
+                .disabled(deleteSettings.lyricsSources == LyricsSourcePreference.defaultPreferences)
+
+                Button(Localized.lyricsClearCache, role: .destructive) {
+                    showClearCacheAlert = true
+                }
+            } footer: {
+                Text(Localized.lyricsClearCacheFooter)
+            }
+        }
+        .environment(\.editMode, .constant(.active))
+        .navigationTitle(Localized.lyricsSources)
+        .navigationBarTitleDisplayMode(.inline)
+        .alert(Localized.lyricsClearCache, isPresented: $showClearCacheAlert) {
+            Button(Localized.lyricsClearCacheConfirm, role: .destructive) {
+                Task {
+                    await LyricsManager.shared.clearCache()
+                }
+            }
+            Button(Localized.cancel, role: .cancel) {}
+        } message: {
+            Text(Localized.lyricsClearCacheMessage)
+        }
+    }
+}
+
+/// Settings page showing on-disk cache usage with granular and one-tap purge (issue #133).
+struct StorageCacheSettingsView: View {
+    @State private var breakdown = CacheStorageBreakdown()
+    @State private var isLoading = true
+    @State private var clearingCategory: CacheCategory?
+    @State private var isClearingAll = false
+    @State private var showClearAllConfirmation = false
+
+    private var isBusy: Bool { isLoading || clearingCategory != nil || isClearingAll }
+
+    var body: some View {
+        Form {
+            Section {
+                HStack {
+                    Text(Localized.totalCachedData)
+                        .font(.headline)
+                    Spacer()
+                    if isLoading {
+                        ProgressView()
+                    } else {
+                        Text(CacheManager.formatBytes(breakdown.totalBytes))
+                            .font(.headline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text(Localized.cacheSafetyFooter)
+            }
+
+            Section(Localized.cacheCategories) {
+                categoryRow(.artwork, title: Localized.cacheArtwork, subtitle: Localized.cacheArtworkDesc)
+                categoryRow(.artistPhotos, title: Localized.cacheArtistPhotos, subtitle: Localized.cacheArtistPhotosDesc)
+                categoryRow(.artistMetadata, title: Localized.cacheArtistMetadata, subtitle: Localized.cacheArtistMetadataDesc)
+                categoryRow(.lyrics, title: Localized.cacheLyrics, subtitle: Localized.cacheLyricsDesc)
+                categoryRow(.networkAndTemp, title: Localized.cacheNetworkTemp, subtitle: Localized.cacheNetworkTempDesc)
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    showClearAllConfirmation = true
+                } label: {
+                    HStack {
+                        Text(Localized.clearAllCaches)
+                        if isClearingAll {
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(isBusy || breakdown.totalBytes == 0)
+            }
+        }
+        .navigationTitle(Localized.storageAndCache)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await refreshBreakdown()
+        }
+        .refreshable {
+            await refreshBreakdown()
+        }
+        .alert(Localized.clearAllCaches, isPresented: $showClearAllConfirmation) {
+            Button(Localized.clear, role: .destructive) {
+                clearAll()
+            }
+            Button(Localized.cancel, role: .cancel) {}
+        } message: {
+            Text(Localized.clearAllCachesMessage)
+        }
+    }
+
+    private func categoryRow(_ category: CacheCategory, title: String, subtitle: String) -> some View {
+        let bytes = breakdown.bytes(for: category)
+        return HStack(spacing: Design.Spacing.m) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: Design.Spacing.s)
+
+            if clearingCategory == category {
+                ProgressView()
+            } else {
+                Text(isLoading ? "…" : CacheManager.formatBytes(bytes))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+
+                Button(Localized.clear) {
+                    clearCategory(category)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy || bytes == 0)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func refreshBreakdown() async {
+        isLoading = true
+        breakdown = await CacheManager.measureStorage()
+        isLoading = false
+    }
+
+    private func clearCategory(_ category: CacheCategory) {
+        clearingCategory = category
+        Task {
+            await CacheManager.clear(category)
+            breakdown = await CacheManager.measureStorage()
+            clearingCategory = nil
+        }
+    }
+
+    private func clearAll() {
+        isClearingAll = true
+        Task {
+            await CacheManager.clearAll()
+            breakdown = await CacheManager.measureStorage()
+            isClearingAll = false
+        }
     }
 }
 

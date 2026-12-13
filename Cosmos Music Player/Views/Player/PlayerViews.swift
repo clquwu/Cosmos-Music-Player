@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import GRDB
 import CoreImage
 
 struct EqualizerBarsExact: View {
@@ -14,8 +15,10 @@ struct EqualizerBarsExact: View {
 
     @State private var kick = false
     @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var activity = HaloActivity.shared
 
-    private var restartKey: String { "\(isActive)-\(trackId ?? "")" }
+    private var shouldAnimate: Bool { isActive && scenePhase == .active && activity.isAppActive }
+    private var restartKey: String { "\(shouldAnimate)-\(trackId ?? "")" }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 1) {
@@ -23,11 +26,11 @@ struct EqualizerBarsExact: View {
                 RoundedRectangle(cornerRadius: 0.5)
                     .fill(color)
                     .frame(width: isLarge ? 2 : 1.5)
-                    .frame(height: isActive && kick ? targetH[i] : minH)
+                    .frame(height: shouldAnimate && kick ? targetH[i] : minH)
                     .animation(
-                        isActive
+                        shouldAnimate
                         ? .easeInOut(duration: durations[i]).repeatForever(autoreverses: true)
-                        : .easeInOut(duration: 0.2),
+                        : nil,
                         value: kick
                     )
             }
@@ -35,15 +38,13 @@ struct EqualizerBarsExact: View {
         .frame(width: isLarge ? 12 : 10, height: isLarge ? 20 : 12)
         .id(restartKey)                 // force view identity reset on key change
         .task(id: restartKey) { restart() } // runs on mount and when key changes
-        .onChange(of: scenePhase) { p in
-            if p == .active { restart() }   // recover after app foregrounding
-        }
     }
 
     private func restart() {
         kick = false
+        guard shouldAnimate else { return }
         DispatchQueue.main.async {
-            if isActive { kick = true }     // start a fresh repeatForever cycle
+            if shouldAnimate { kick = true }     // start a fresh repeatForever cycle
         }
     }
 }
@@ -117,6 +118,7 @@ struct PlayerView: View {
     @State private var isAnimating = false
     @State private var isFavorite = false
     @State private var showPlaylistDialog = false
+    @State private var showSpeedSheet = false
     @State private var currentLyrics: Lyrics? = nil
     @State private var isLoadingLyrics = false
     @State private var settings = DeleteSettings.load()
@@ -132,12 +134,13 @@ struct PlayerView: View {
     private var accent: Color { settings.backgroundColorChoice.color }
 
     @AppStorage(PlayerBackgroundStyle.storageKey) private var backgroundStyle: PlayerBackgroundStyle = .deviceDefault
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
 
     /// The progress bar and "on" buttons follow the backdrop: the theme
     /// colour where the theme is part of it, the cover's colour otherwise.
     private var controlAccent: Color {
         switch backgroundStyle {
-        case .blend, .theme: return palette.accent
+        case .halo, .blend, .theme: return palette.accent
         case .blurredCover: return palette.artworkAccent
         }
     }
@@ -182,6 +185,9 @@ struct PlayerView: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .sheet(isPresented: $showPlaylistDialog) {
             playlistSheet
+        }
+        .sheet(isPresented: $showSpeedSheet) {
+            PlaybackSpeedSheet(accent: controlAccent, background: speedSheetBackground)
         }
         .onAppear {
             Task {
@@ -228,6 +234,8 @@ struct PlayerView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
             settings = DeleteSettings.load()
+            if !lyricsEnabled && compactPanel == .lyrics { compactPanel = nil }
+            loadLyricsIfVisible()
         }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("CosmosDebugPlayerPanel"))) { notification in
@@ -462,8 +470,6 @@ struct PlayerView: View {
         }
     }
 
-    /// The small artwork-and-title header that replaces the big artwork
-    /// while lyrics or the queue are open on a phone. Tapping it goes back.
     private var likeButton: some View {
         Button {
             toggleFavorite()
@@ -483,10 +489,12 @@ struct PlayerView: View {
         Menu {
             // A mix grown from the song playing now; it replaces the queue,
             // starting from this song.
-            Button {
-                Task { await MixStore.shared.playSongMix(from: track) }
-            } label: {
-                Label(Localized.songMix, systemImage: "dot.radiowaves.left.and.right")
+            if mixesEnabled {
+                Button {
+                    Task { await MixStore.shared.playSongMix(from: track) }
+                } label: {
+                    Label(Localized.songMix, systemImage: "dot.radiowaves.left.and.right")
+                }
             }
 
             Button {
@@ -517,6 +525,11 @@ struct PlayerView: View {
                 sleepTimerItems
             } label: {
                 Label(Localized.sleepTimer, systemImage: sleepTimer.isActive ? "moon.zzz.fill" : "moon.zzz")
+            }
+
+            // Always here; the bottom-row button is optional.
+            PlaybackSpeedMenuItem {
+                showSpeedSheet = true
             }
         } label: {
             Image(systemName: "ellipsis")
@@ -642,6 +655,12 @@ struct PlayerView: View {
                 .accessibilityLabel(Localized.sleepTimer)
             }
 
+            if settings.showPlaybackSpeedButton {
+                PlaybackSpeedRowButton(accent: controlAccent) {
+                    showSpeedSheet = true
+                }
+            }
+
             RoutePickerButton()
                 .frame(width: Design.Size.minTouch, height: Design.Size.minTouch)
                 .frame(maxWidth: .infinity)
@@ -724,7 +743,7 @@ struct PlayerView: View {
                     trackArtist: artistName,
                     onRetry: { loadLyrics(forceRefresh: true) },
                     track: playerEngine.currentTrack,
-                    onSelectAlternative: { id in applyLyricsAlternative(id) }
+                    onSelectAlternative: { candidate in applyLyricsAlternative(candidate) }
                 )
             case .queue:
                 QueueManagementView(isEmbedded: true)
@@ -750,6 +769,15 @@ struct PlayerView: View {
                 PlaylistSelectionView(track: currentTrack)
                     .accentColor(accent)
             }
+        }
+    }
+
+    /// The dark end of whichever backdrop is on screen, for the speed sheet.
+    private var speedSheetBackground: Color {
+        switch backgroundStyle {
+        case .blend: return palette.blendBottom
+        case .halo, .theme: return palette.themeBottom
+        case .blurredCover: return palette.bottom
         }
     }
 
@@ -1010,13 +1038,13 @@ struct PlayerView: View {
         loadLyrics()
     }
 
-    /// Adopts a specific lrclib record the user picked over the automatic match.
-    private func applyLyricsAlternative(_ id: Int) {
+    /// Adopts a specific candidate the user picked over the automatic match.
+    private func applyLyricsAlternative(_ candidate: LyricsManager.LyricsCandidate) {
         guard let currentTrack = playerEngine.currentTrack else { return }
 
         isLoadingLyrics = true
         Task {
-            let lyrics = await LyricsManager.shared.useAlternative(id, for: currentTrack)
+            let lyrics = await LyricsManager.shared.useAlternative(candidate, for: currentTrack)
             await MainActor.run {
                 if let lyrics { currentLyrics = lyrics }
                 isLoadingLyrics = false
@@ -1256,6 +1284,7 @@ struct PlayerPalette: Equatable {
     /// falls back to the dark gradient, which needs none.
     func textScrim(for style: PlayerBackgroundStyle, hasArtwork: Bool) -> Double {
         switch style {
+        case .halo: return 0
         case .blend: return blendScrim
         case .theme: return themeScrim
         case .blurredCover: return hasArtwork ? coverScrim : 0
@@ -1438,6 +1467,7 @@ private struct PanelScrim: View {
 
 /// How the full-screen player is lit, chosen in Settings.
 enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
+    case halo
     /// The cover's colour above, the theme colour below.
     case blend
     /// The theme colour alone.
@@ -1447,14 +1477,11 @@ enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
 
     static let storageKey = "cosmos.playerBackground"
 
-    /// Until the listener picks one: the blurred cover on a phone, where the
-    /// cover fills the screen behind the controls; the cover's colours with
-    /// the theme on iPad, where a blurred cover stretched that large looks
-    /// smeared.
     /// Reads a stored choice; "artwork", a style since removed, becomes the
     /// blurred cover, its closest replacement.
     init?(rawValue: String) {
         switch rawValue {
+        case "halo": self = .halo
         case "blend": self = .blend
         case "theme": self = .theme
         case "blurredCover", "artwork": self = .blurredCover
@@ -1470,6 +1497,7 @@ enum PlayerBackgroundStyle: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .halo: return Localized.playerHalo
         case .blend: return Localized.playerBackgroundBlend
         case .theme: return Localized.playerBackgroundTheme
         case .blurredCover: return Localized.playerBackgroundBlurredCover
@@ -1484,6 +1512,10 @@ private struct PlayerBackdrop: View {
 
     var body: some View {
         switch style {
+        case .halo:
+            backdrop(top: palette.top, bottom: .black, glow: palette.glow,
+                     secondColor: palette.accent, accentStrength: 0.72,
+                     accentLine: HaloLine(start: UnitPoint(x: 0, y: 0.46), end: UnitPoint(x: 1, y: 0.96)))
         case .blurredCover where artwork != nil:
             blurredCover
         case .blend:
@@ -1505,6 +1537,7 @@ private struct PlayerBackdrop: View {
                     color: glow ?? palette.glow,
                     transparentBase: true,
                     intensityScale: 0.8,
+                    miniOverride: style == .halo ? true : nil,
                     animates: animates
                 )
             )
@@ -1517,6 +1550,7 @@ private struct PlayerBackdrop: View {
                     color: secondColor ?? palette.accent,
                     transparentBase: true,
                     intensityScale: accentStrength,
+                    miniOverride: style == .halo ? true : nil,
                     animates: animates
                 )
             )
@@ -1683,6 +1717,7 @@ private struct RoutePickerButton: UIViewRepresentable {
 /// (artwork, sheets and controls) is not recomputed four times per second.
 private struct PlayerProgressSection: View {
     @ObservedObject private var progress = PlayerEngine.shared.progress
+    @ObservedObject private var speed = PlayerEngine.shared.playbackSpeed
     let duration: TimeInterval
     let formatDescription: String?
     var accentColor: Color = .white
@@ -1707,17 +1742,30 @@ private struct PlayerProgressSection: View {
 
             HStack {
                 Text(DurationFormatter.string(seconds: progress.playbackTime))
-                Spacer()
-                if let formatDescription {
-                    Text(formatDescription)
-                        .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 0) {
+                    if let formatDescription {
+                        Text(formatDescription)
+                            .lineLimit(1)
+                    }
+                    // A speed other than normal is always visible here, even
+                    // with the speed button hidden. Never truncated: a long
+                    // format line gives way to it instead.
+                    if !PlaybackSpeed.isNormal(speed.effective) {
+                        Text((formatDescription == nil ? "" : " · ") + PlaybackSpeed.label(speed.effective))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .fixedSize()
+                    }
                 }
-                Spacer()
+                .minimumScaleFactor(0.75)
                 Text("-" + DurationFormatter.string(seconds: max(0, duration - progress.playbackTime)))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
-            .font(.caption.weight(.medium))
+            .font(.caption.weight(.semibold))
             .monospacedDigit()
-            .foregroundStyle(.white.opacity(0.6))
+            .lineLimit(1)
+            .foregroundStyle(.white.opacity(0.78))
             .accessibilityHidden(true)
         }
     }
@@ -1733,7 +1781,7 @@ private struct LiveLyricsPanel: View {
     let trackArtist: String?
     let onRetry: (() -> Void)?
     let track: Track?
-    let onSelectAlternative: ((Int) -> Void)?
+    let onSelectAlternative: ((LyricsManager.LyricsCandidate) -> Void)?
 
     var body: some View {
         LyricsView(
@@ -2146,6 +2194,7 @@ struct TrackRowView: View, @MainActor Equatable {
     // from re-rendering this row, so a copy would keep the old colour after a
     // theme change. An observed object still invalidates the row itself.
     @ObservedObject private var theme = ThemeStore.shared
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
     @Environment(\.playerAccent) private var playerAccent
 
     /// In the player's Up Next, the player's colour; elsewhere the theme's.
@@ -2197,11 +2246,18 @@ struct TrackRowView: View, @MainActor Equatable {
             PlaylistSelectionView(track: track)
                 .accentColor(accent)
         }
-        .alert(Localized.deleteFile, isPresented: $showDeleteConfirmation) {
-            Button(Localized.delete, role: .destructive) { deleteFile() }
+        .alert(
+            theme.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFile,
+            isPresented: $showDeleteConfirmation
+        ) {
+            Button(theme.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { deleteFile() }
             Button(Localized.cancel, role: .cancel) { }
         } message: {
-            Text(Localized.deleteFileConfirmation(track.title))
+            Text(
+                theme.deleteFromLibraryOnly
+                    ? Localized.removeFromLibraryConfirmation(track.title)
+                    : Localized.deleteFileConfirmation(track.title)
+            )
         }
         .onAppear {
             isFavorite = (try? appCoordinator.isFavorite(trackStableId: track.stableId)) ?? false
@@ -2316,7 +2372,7 @@ struct TrackRowView: View, @MainActor Equatable {
             .accessibilityAction { onTap() }
             .accessibilityAction(named: Localized.playNext) { PlayerEngine.shared.insertNext(track) }
             .accessibilityAction(named: Localized.addToQueue) { PlayerEngine.shared.addToQueue(track) }
-            .accessibilityAction(named: Localized.songMix) { Task { await MixStore.shared.playSongMix(from: track) } }
+            .modifier(SongMixAccessibilityAction(isEnabled: mixesEnabled, track: track))
             .accessibilityAction(named: isFavorite ? Localized.removeFromLikedSongs : Localized.addToLikedSongs) { toggleFavorite() }
 
             // MARK: - Menu / Action Area
@@ -2406,10 +2462,12 @@ struct TrackRowView: View, @MainActor Equatable {
                 Label(Localized.addToQueue, systemImage: "text.append")
             }
 
-            Button {
-                Task { await MixStore.shared.playSongMix(from: track) }
-            } label: {
-                Label(Localized.songMix, systemImage: "dot.radiowaves.left.and.right")
+            if mixesEnabled {
+                Button {
+                    Task { await MixStore.shared.playSongMix(from: track) }
+                } label: {
+                    Label(Localized.songMix, systemImage: "dot.radiowaves.left.and.right")
+                }
             }
         }
 
@@ -2460,7 +2518,10 @@ struct TrackRowView: View, @MainActor Equatable {
             Button(role: .destructive) {
                 showDeleteConfirmation = true
             } label: {
-                Label(Localized.deleteFile, systemImage: "trash")
+                Label(
+                    theme.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFile,
+                    systemImage: theme.deleteFromLibraryOnly ? "minus.circle" : "trash"
+                )
             }
         }
     }
@@ -2633,6 +2694,9 @@ struct WaveformView: View {
     @State private var waveHeights: [CGFloat] = Array(repeating: 2, count: 6)
     @State private var timer: Timer?
     @State private var animationTrigger = false
+    @ObservedObject private var activity = HaloActivity.shared
+
+    private var shouldAnimate: Bool { isPlaying && activity.isAppActive }
     
     var body: some View {
         HStack(alignment: .center, spacing: 1) {
@@ -2641,20 +2705,21 @@ struct WaveformView: View {
                     .fill(color.opacity(0.8))
                     .frame(width: 2, height: waveHeights[index])
                     .animation(
-                        .easeInOut(duration: 0.3)
-                        .repeatForever(autoreverses: true),
+                        shouldAnimate
+                        ? .easeInOut(duration: 0.3).repeatForever(autoreverses: true)
+                        : nil,
                         value: animationTrigger
                     )
             }
         }
         .onAppear {
-            startWaveform()
+            if shouldAnimate { startWaveform() }
         }
         .onDisappear {
             stopWaveform()
         }
-        .onChange(of: isPlaying) { newValue in
-            if newValue {
+        .onChange(of: shouldAnimate) { _, active in
+            if active {
                 startWaveform()
             } else {
                 stopWaveform()
@@ -2663,7 +2728,7 @@ struct WaveformView: View {
     }
     
     private func startWaveform() {
-        guard timer == nil && isPlaying else { return }
+        guard timer == nil && shouldAnimate else { return }
         
         // Start with animated heights
         updateWaveHeights()
@@ -2702,6 +2767,21 @@ struct WaveformView: View {
         
         withAnimation(.easeInOut(duration: 0.3)) {
             waveHeights = newHeights
+        }
+    }
+}
+
+private struct SongMixAccessibilityAction: ViewModifier {
+    let isEnabled: Bool
+    let track: Track
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.accessibilityAction(named: Localized.songMix) {
+                Task { await MixStore.shared.playSongMix(from: track) }
+            }
+        } else {
+            content
         }
     }
 }

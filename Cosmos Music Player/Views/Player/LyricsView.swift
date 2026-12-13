@@ -428,10 +428,10 @@ struct LyricsView: View {
     var onSeek: ((TimeInterval) -> Void)? = nil
     /// Re-runs the lookup, ignoring any remembered miss.
     var onRetry: (() -> Void)? = nil
-    /// Loads every lrclib record for this track, best match first.
+    /// Loads candidates across all enabled online sources for this track, best match first.
     var loadAlternatives: (() async -> [LyricsManager.LyricsCandidate])? = nil
     /// Adopts one of them.
-    var onSelectAlternative: ((Int) -> Void)? = nil
+    var onSelectAlternative: ((LyricsManager.LyricsCandidate) -> Void)? = nil
     /// Shown inside the player rather than as its own screen: no background
     /// or title bar of its own, and edges that fade to transparent so the
     /// player's colour shows through instead of black bands.
@@ -484,9 +484,9 @@ struct LyricsView: View {
                         // ending in mid-air with live text below it.
                         .ignoresSafeArea(edges: .bottom)
                 }
+                .preferredColorScheme(.dark)
             }
         }
-        .preferredColorScheme(.dark)
         // The lyric type scales with the user's text size, but the two largest
         // accessibility steps leave room for barely a word per line.
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
@@ -495,9 +495,9 @@ struct LyricsView: View {
                 LyricsVersionPicker(
                     accent: accent,
                     load: loadAlternatives,
-                    onSelect: { id in
+                    onSelect: { candidate in
                         showVersionPicker = false
-                        onSelectAlternative?(id)
+                        onSelectAlternative?(candidate)
                     }
                 )
             }
@@ -791,6 +791,7 @@ struct LyricsView: View {
                     clock: clock,
                     accent: accent,
                     bottomClearance: showTimingControls ? LyricsTimingPanel.reservedHeight : 0,
+                    sourceAttribution: sourceAttribution(for: lyrics),
                     // A tapped line should light up the moment its audio is
                     // heard, so the seek lands where the corrected clock - not
                     // the file's raw timestamp - says that line begins.
@@ -817,7 +818,7 @@ struct LyricsView: View {
                     }
                 }
             } else if !lyrics.plainLyrics.isEmpty {
-                plainLyricsView(lyrics.plainLyrics)
+                plainLyricsView(lyrics.plainLyrics, sourceAttribution: sourceAttribution(for: lyrics))
             } else {
                 unavailableCard
             }
@@ -848,7 +849,12 @@ struct LyricsView: View {
     /// the edges. Without timestamps there is no active line to lift out, so
     /// the type carries the whole job - which is why it is set at the size the
     /// synced view gives its *neighbouring* lines rather than its body size.
-    private func plainLyricsView(_ text: String) -> some View {
+    private func sourceAttribution(for lyrics: Lyrics) -> String? {
+        guard let name = lyrics.source.displayName else { return nil }
+        return String(format: Localized.lyricsSourceFormat, name)
+    }
+
+    private func plainLyricsView(_ text: String, sourceAttribution: String?) -> some View {
         ZStack {
             ScrollView {
                 VStack(spacing: 26) {
@@ -860,6 +866,13 @@ struct LyricsView: View {
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity)
+                    }
+
+                    if let sourceAttribution {
+                        Text(sourceAttribution)
+                            .font(.caption)
+                            .foregroundColor(.white.opacity(0.45))
+                            .padding(.top, 12)
                     }
                 }
                 .textSelection(.enabled)
@@ -951,6 +964,7 @@ private struct SyncedLyricsScroller: View {
     let accent: Color
     /// Room kept free at the bottom for the timing panel.
     var bottomClearance: CGFloat = 0
+    var sourceAttribution: String? = nil
     let onSeek: ((TimeInterval) -> Void)?
 
     /// How long after the user stops scrolling before the view takes the
@@ -960,6 +974,12 @@ private struct SyncedLyricsScroller: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.lyricsFadeToTransparent) private var fadeToTransparent
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var activity = HaloActivity.shared
+
+    private var isClockAnimated: Bool {
+        clock.isRunning && activity.isAppActive && scenePhase == .active
+    }
 
     @ScaledMetric(relativeTo: .title2) private var activeFontSize: CGFloat = 28
     @ScaledMetric(relativeTo: .body) private var nearFontSize: CGFloat = 21
@@ -992,18 +1012,29 @@ private struct SyncedLyricsScroller: View {
     /// made this the heaviest screen in the app.
     private static let frameInterval: TimeInterval = 1.0 / 20
 
-    /// Publishes row changes the frame they happen. Paused with playback, when
-    /// a seek arrives as a new anchor and re-evaluates it anyway.
+    /// Publishes row changes the frame they happen. Unmounted while paused or
+    /// backgrounded so SwiftUI never spins a TimelineView with the screen off.
+    @ViewBuilder
     private var activeRowTracker: some View {
-        TimelineView(.animation(minimumInterval: Self.frameInterval, paused: !clock.isRunning)) { _ in
+        if isClockAnimated {
+            TimelineView(.animation(minimumInterval: Self.frameInterval)) { _ in
+                let index = LyricRowBuilder.activeIndex(in: rows, at: clock.time())
+                Color.clear
+                    .onChange(of: index, initial: true) { _, newValue in
+                        activeIndex = newValue
+                    }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        } else {
             let index = LyricRowBuilder.activeIndex(in: rows, at: clock.time())
             Color.clear
                 .onChange(of: index, initial: true) { _, newValue in
                     activeIndex = newValue
                 }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 
     var body: some View {
@@ -1020,6 +1051,13 @@ private struct SyncedLyricsScroller: View {
 
                             ForEach(rows) { row in
                                 rowButton(row, proxy: proxy)
+                            }
+
+                            if let sourceAttribution {
+                                Text(sourceAttribution)
+                                    .font(.caption)
+                                    .foregroundColor(.white.opacity(0.45))
+                                    .padding(.top, 24)
                             }
 
                             Color.clear.frame(height: inset)
@@ -1115,9 +1153,16 @@ private struct SyncedLyricsScroller: View {
                     .shadow(color: isActive ? accent.opacity(0.45) : .clear, radius: 12)
             case .gap:
                 // The dots of an instrumental break still fill in time, but
-                // slowly - a few redraws a second, only while it is the one
-                // playing.
-                TimelineView(.animation(minimumInterval: 1.0 / 8, paused: !(isActive && clock.isRunning))) { _ in
+                // slowly - a few redraws a second, only while active in foreground.
+                if isActive && isClockAnimated {
+                    TimelineView(.animation(minimumInterval: 1.0 / 8)) { _ in
+                        LyricsBreakIndicator(
+                            progress: breakProgress(row, at: clock.time()),
+                            isActive: isActive,
+                            accent: accent
+                        )
+                    }
+                } else {
                     LyricsBreakIndicator(
                         progress: breakProgress(row, at: clock.time()),
                         isActive: isActive,
@@ -1693,16 +1738,16 @@ private struct LyricsStatusCard: View {
     }
 }
 
-/// Lets the user override the automatic match with any record lrclib holds.
+/// Lets the user override the automatic match with a candidate from any enabled
+/// online source.
 ///
-/// Duration is shown for every row because it is usually the thing that tells
-/// two records of the same song apart - a radio edit from an album cut, a live
-/// take from the studio one - and it is the field the automatic scorer weighs
-/// most heavily when it gets the choice wrong.
+/// Duration and source name are shown for every row because they are usually
+/// what tells two versions apart - a radio edit from an album cut, a live take
+/// from the studio one, or a cleaner timing from another provider.
 private struct LyricsVersionPicker: View {
     let accent: Color
     let load: () async -> [LyricsManager.LyricsCandidate]
-    let onSelect: (Int) -> Void
+    let onSelect: (LyricsManager.LyricsCandidate) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var candidates: [LyricsManager.LyricsCandidate]?
@@ -1720,7 +1765,7 @@ private struct LyricsVersionPicker: View {
                     } else {
                         List(candidates) { candidate in
                             Button {
-                                onSelect(candidate.id)
+                                onSelect(candidate)
                             } label: {
                                 row(for: candidate)
                             }
@@ -1759,6 +1804,10 @@ private struct LyricsVersionPicker: View {
                 .lineLimit(1)
 
             HStack(spacing: 8) {
+                if let sourceName = candidate.source.displayName {
+                    sourceBadge(sourceName)
+                }
+
                 if !candidate.albumName.isEmpty {
                     Text(candidate.albumName)
                         .lineLimit(1)
@@ -1777,6 +1826,15 @@ private struct LyricsVersionPicker: View {
         }
         .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+
+    private func sourceBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundColor(.primary.opacity(0.85))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.secondary.opacity(0.18)))
     }
 
     private func badge(_ text: String) -> some View {

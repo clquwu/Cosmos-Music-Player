@@ -2,31 +2,31 @@
 //  LyricsManager.swift
 //  Cosmos Music Player
 //
-//  Manages lyrics fetching from embedded metadata and lrclib.net
+//  Manages lyrics fetching from embedded metadata, sidecar files, and online providers
 //
 
 import Foundation
 import AVFoundation
 
-/// One timed word from an Enhanced LRC ("A2") line.
+/// One timed word from an Enhanced LRC ("A2") line or word-timed source.
 ///
 /// A trailing entry with empty text is kept rather than discarded: the format
 /// conventionally closes a line with a bare `<mm:ss.xx>` marking where the last
 /// word *ends*, and that is the only place that information exists.
-struct LyricsWord: Equatable, Codable {
+struct LyricsWord: Equatable, Codable, Sendable {
     let timestamp: TimeInterval
     let text: String
 }
 
-struct LyricsLine: Equatable, Codable {
+struct LyricsLine: Equatable, Codable, Sendable {
     let timestamp: TimeInterval?
     let text: String
-    /// Word timings, when the source carried them. lrclib is line-level only,
-    /// so in practice these come from a file's own embedded lyrics.
+    /// Word timings, when the source carried them (Enhanced LRC, TTML, or
+    /// LyricsPlus syllables).
     var words: [LyricsWord]? = nil
 }
 
-struct Lyrics: Codable {
+struct Lyrics: Equatable, Codable, Sendable {
     let plainLyrics: String
     let syncedLyrics: [LyricsLine]
     let isInstrumental: Bool
@@ -37,12 +37,40 @@ struct Lyrics: Codable {
     /// than anywhere else so it rides the existing per-song disk cache.
     var userOffset: TimeInterval? = nil
 
-    enum LyricsSource: String, Codable {
+    enum LyricsSource: String, Codable, Equatable, Sendable {
         case embedded
         /// A `<song>.lrc` file beside the audio file.
         case sidecar
         case lrclib
+        case lyricsPlus
+        case lrcRed
+        case unison
+        case netease
+        case qqMusic
+        case kugou
         case none
+
+        var isOnline: Bool {
+            switch self {
+            case .lrclib, .lyricsPlus, .lrcRed, .unison, .netease, .qqMusic, .kugou:
+                return true
+            case .embedded, .sidecar, .none:
+                return false
+            }
+        }
+
+        var displayName: String? {
+            switch self {
+            case .lrclib: return "LRCLIB"
+            case .lyricsPlus: return "LyricsPlus"
+            case .lrcRed: return "Lrc.Red"
+            case .unison: return "Unison"
+            case .netease: return "NetEase"
+            case .qqMusic: return "QQ Music"
+            case .kugou: return "KuGou"
+            case .embedded, .sidecar, .none: return nil
+            }
+        }
     }
 }
 
@@ -91,33 +119,39 @@ actor LyricsManager {
         }
 
         // Lyrics on the device need no network and are the user's own copy, so
-        // they outrank anything lrclib could answer.
+        // they outrank anything an online source could answer.
         if let local = await getLocalLyrics(for: track) {
             print("📝 Found local (\(local.source.rawValue)) lyrics for: \(track.title)")
             await store(local, for: track.stableId)
             return local
         }
 
-        if isMissRemembered(for: track.stableId) {
-            print("📝 Skipping lrclib - no match remembered for: \(track.title)")
+        let enabledSources = enabledOnlineSources()
+        guard !enabledSources.isEmpty else {
+            print("📝 All online lyrics sources disabled - skipping lookup for: \(track.title)")
             return nil
         }
 
-        switch await fetchFromLRCLib(for: track) {
+        if isMissRemembered(for: track.stableId, enabledSources: enabledSources) {
+            print("📝 Skipping online lookup - no match remembered for: \(track.title)")
+            return nil
+        }
+
+        switch await fetchFromOnlineSources(for: track, sources: enabledSources) {
         case .found(let lyrics):
-            print("📝 Fetched lyrics from lrclib.net for: \(track.title)")
+            print("📝 Fetched lyrics from \(lyrics.source.displayName ?? lyrics.source.rawValue) for: \(track.title)")
             await store(lyrics, for: track.stableId)
             return lyrics
 
         case .noMatch:
             print("⚠️ No lyrics found for: \(track.title)")
-            await rememberMiss(for: track.stableId)
+            await rememberMiss(for: track.stableId, sources: enabledSources)
             return nil
 
         case .unreachable:
-            // Offline, or lrclib is down. That is not evidence the song has no
-            // lyrics, so nothing is remembered and the next attempt tries again.
-            print("📴 Could not reach lrclib for: \(track.title)")
+            // Offline, or every source is down. That is not evidence the song
+            // has no lyrics, so nothing is remembered and the next attempt tries again.
+            print("📴 Could not reach any lyrics source for: \(track.title)")
             return nil
         }
     }
@@ -135,12 +169,21 @@ actor LyricsManager {
             return local
         }
 
-        guard case .found(let lyrics) = await fetchFromLRCLib(for: track) else {
+        let enabledSources = enabledOnlineSources()
+        guard !enabledSources.isEmpty else { return nil }
+
+        guard case .found(let lyrics) = await fetchFromOnlineSources(for: track, sources: enabledSources) else {
             return nil
         }
 
         await store(lyrics, for: track.stableId)
         return lyrics
+    }
+
+    private func enabledOnlineSources() -> [OnlineLyricsSource] {
+        DeleteSettings.load().lyricsSources
+            .filter(\.isEnabled)
+            .map(\.source)
     }
 
     /// Whether this track's lyrics are already on disk and will open offline.
@@ -224,7 +267,7 @@ actor LyricsManager {
     /// modification-date test is what keeps a version the user explicitly
     /// picked from the lrclib list winning over an older sidecar.
     private func preferringNewerSidecar(over cached: Lyrics, for track: Track) async -> Lyrics {
-        guard cached.source == .lrclib || cached.source == .sidecar else { return cached }
+        guard cached.source.isOnline || cached.source == .sidecar else { return cached }
 
         let audioURL = DatabaseManager.localFileURL(forStoredPath: track.path)
         // Cache hits stay cheap: one stat of the folder instead of listing it
@@ -270,7 +313,7 @@ actor LyricsManager {
     }
 
     private func readSidecarLyrics(at url: URL) async -> Lyrics? {
-        guard let data = await readFileData(url),
+        guard let data = await readBoundedFileData(url, maxBytes: Self.maximumSidecarSize + 1),
               !data.isEmpty, data.count <= Self.maximumSidecarSize,
               let text = Self.decodeSidecarText(data) else {
             return nil
@@ -418,42 +461,20 @@ actor LyricsManager {
     }
 
     private nonisolated func extractFlacLyrics(from url: URL) async -> String? {
-        guard let data = await readFileData(url) else { return nil }
-        guard data.count >= 4,
-              data[0] == 0x66, data[1] == 0x4C, data[2] == 0x61, data[3] == 0x43 else {
+        guard let blocks = try? AudioFileHeaderReader.readCoordinated(at: url, { readingURL in
+            try AudioFileHeaderReader.readFLACMetadataBlocks(from: readingURL, includePicture: false)
+        }), let commentData = blocks.vorbisComment else {
             return nil
         }
 
-        var offset = 4
-
-        while offset + 4 <= data.count {
-            let blockHeader = data[offset]
-            let isLast = (blockHeader & 0x80) != 0
-            let blockType = blockHeader & 0x7F
-            let blockSize = Int(data[offset + 1]) << 16 | Int(data[offset + 2]) << 8 | Int(data[offset + 3])
-            offset += 4
-
-            guard blockSize >= 0, offset + blockSize <= data.count else {
-                return nil
-            }
-
-            if blockType == 4 {
-                let commentData = data.subdata(in: offset..<offset + blockSize)
-                let comments = parseVorbisComments(commentData)
-                if let lyrics = chooseVorbisLyrics(from: comments) {
-                    return lyrics
-                }
-            }
-
-            offset += blockSize
-            if isLast { break }
-        }
-
-        return nil
+        let comments = parseVorbisComments(commentData)
+        return chooseVorbisLyrics(from: comments)
     }
 
     private nonisolated func extractScannedVorbisLyrics(from url: URL) async -> String? {
-        guard let data = await readFileData(url) else { return nil }
+        // Vorbis/Opus comment headers live near the start of the stream;
+        // read only the opening 2 MB rather than mapping the whole audio file.
+        guard let data = await readBoundedFileData(url, maxBytes: 2 * 1024 * 1024) else { return nil }
         return scanTextTags(
             in: data,
             keys: ["SYNCEDLYRICS", "SYNCLYRICS", "LYRICS", "UNSYNCEDLYRICS"]
@@ -461,55 +482,48 @@ actor LyricsManager {
     }
 
     private nonisolated func extractID3Lyrics(from url: URL) async -> String? {
-        guard let data = await readFileData(url), data.count >= 10 else { return nil }
+        guard let data = try? AudioFileHeaderReader.readCoordinated(at: url, { readingURL in
+            try AudioFileHeaderReader.readID3v2Tag(from: readingURL)
+        }), data.count >= 10 else {
+            return nil
+        }
         return parseID3Lyrics(from: data, offset: 0)
     }
 
     private nonisolated func extractScannedID3Lyrics(from url: URL) async -> String? {
-        guard let data = await readFileData(url),
-              let id3Range = data.range(of: Data([0x49, 0x44, 0x33])) else {
-            return nil
+        // DFF/DSDIFF stores ID3 chunks either near the header or at the tail.
+        let id3Sig = Data([0x49, 0x44, 0x33])
+        if let prefix = await readBoundedFileData(url, maxBytes: 2 * 1024 * 1024),
+           let id3Range = prefix.range(of: id3Sig) {
+            return parseID3Lyrics(from: prefix, offset: id3Range.lowerBound)
         }
-
-        return parseID3Lyrics(from: data, offset: id3Range.lowerBound)
+        if let tail = try? AudioFileHeaderReader.readCoordinated(at: url, { readingURL in
+            try AudioFileHeaderReader.readTail(of: readingURL, maxBytes: 2 * 1024 * 1024)
+        }), let id3Range = tail.range(of: id3Sig) {
+            return parseID3Lyrics(from: tail, offset: id3Range.lowerBound)
+        }
+        return nil
     }
 
     private nonisolated func extractDSFLyrics(from url: URL) async -> String? {
-        guard let data = await readFileData(url),
-              data.count >= 28,
-              data[0] == 0x44, data[1] == 0x53, data[2] == 0x44, data[3] == 0x20 else {
+        guard let header = try? AudioFileHeaderReader.readCoordinated(at: url, { readingURL in
+            try AudioFileHeaderReader.readDSFHeaderAndID3(from: readingURL)
+        }), let id3Data = header.id3Data else {
             return nil
         }
 
-        let metadataPointer = readLittleEndianUInt64(from: data, offset: 20)
-        guard metadataPointer > 0, metadataPointer < UInt64(data.count) else {
-            return nil
-        }
-
-        return parseID3Lyrics(from: data, offset: Int(metadataPointer))
+        return parseID3Lyrics(from: id3Data, offset: 0)
     }
 
-    private nonisolated func readFileData(_ url: URL) async -> Data? {
-        var coordinatorError: NSError?
-        var readData: Data?
-        var readError: Error?
-        let coordinator = NSFileCoordinator()
-
-        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinatorError) { readingURL in
-            do {
-                readData = try Data(contentsOf: readingURL, options: .mappedIfSafe)
-            } catch {
-                readError = error
+    private nonisolated func readBoundedFileData(_ url: URL, maxBytes: Int) async -> Data? {
+        do {
+            return try AudioFileHeaderReader.readCoordinated(at: url) { readingURL in
+                try AudioFileHeaderReader.readPrefix(of: readingURL, maxBytes: maxBytes)
             }
-        }
-
-        if let error = coordinatorError {
-            print("⚠️ Failed to coordinate lyrics metadata read from \(url.lastPathComponent): \(error)")
-        } else if let error = readError {
+        } catch {
             print("⚠️ Failed to read lyrics metadata from \(url.lastPathComponent): \(error)")
+            return nil
         }
-
-        return readData
     }
 
     private nonisolated func parseVorbisComments(_ data: Data) -> [String: [String]] {
@@ -888,29 +902,134 @@ actor LyricsManager {
                UInt32(data[offset + 3])
     }
 
-    // MARK: - LRCLIB API
+    // MARK: - Online Providers Waterfall
 
-    enum LookupOutcome {
+    enum LookupOutcome: Sendable {
         case found(Lyrics)
-        /// lrclib answered, and nothing it returned is this song.
+        /// Providers answered, and nothing they returned is this song.
         case noMatch
-        /// We never got an answer - offline, timeout, or lrclib is down.
+        /// We never got an answer - offline, timeout, or every provider is down.
         case unreachable
     }
 
-    private func fetchFromLRCLib(for track: Track) async -> LookupOutcome {
+    /// How far apart `fetchFromOnlineSources` starts each provider in priority
+    /// order. A hit on the first source cancels the rest before they fire; a
+    /// miss on the first source already has the next sources in flight.
+    private static let providerStaggerNanoseconds: UInt64 = 200_000_000
+
+    private func buildLookupQuery(for track: Track) async -> LyricsLookupQuery? {
+        guard let artistName = try? getArtistName(for: track), !artistName.isEmpty else {
+            print("⚠️ No artist tag - cannot look up lyrics")
+            return nil
+        }
+        let albumName = (try? getAlbumName(for: track)) ?? nil
+        let duration = await knownDuration(of: track)
+        return LyricsLookupQuery(
+            title: track.title,
+            artist: artistName,
+            album: albumName,
+            duration: duration
+        )
+    }
+
+    /// Queries enabled online sources in user priority order using a staggered
+    /// parallel waterfall.
+    ///
+    /// - Synced (or instrumental) lyrics from a higher-priority source stop the
+    ///   search immediately and cancel lower-priority requests.
+    /// - Plain-only lyrics are held as a fallback while lower-priority sources
+    ///   are still checked for a synced match.
+    private func fetchFromOnlineSources(
+        for track: Track,
+        sources: [OnlineLyricsSource]
+    ) async -> LookupOutcome {
+        guard !sources.isEmpty else { return .noMatch }
+        guard let query = await buildLookupQuery(for: track) else { return .noMatch }
+
+        return await withTaskGroup(of: (Int, LookupOutcome).self) { group in
+            for (index, source) in sources.enumerated() {
+                group.addTask {
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(index) * Self.providerStaggerNanoseconds)
+                    }
+                    guard !Task.isCancelled else { return (index, .unreachable) }
+                    let outcome = await self.fetch(from: source, query: query)
+                    return (index, outcome)
+                }
+            }
+
+            var results: [Int: LookupOutcome] = [:]
+            var nextIndex = 0
+            var bestPlain: Lyrics?
+            var reachedAny = false
+
+            while let (index, outcome) = await group.next() {
+                results[index] = outcome
+
+                while let current = results[nextIndex] {
+                    nextIndex += 1
+                    switch current {
+                    case .found(let lyrics):
+                        reachedAny = true
+                        if !lyrics.syncedLyrics.isEmpty || lyrics.isInstrumental {
+                            group.cancelAll()
+                            return .found(lyrics)
+                        }
+                        bestPlain = bestPlain ?? lyrics
+                    case .noMatch:
+                        reachedAny = true
+                    case .unreachable:
+                        break
+                    }
+                }
+            }
+
+            if let bestPlain {
+                return .found(bestPlain)
+            }
+            return reachedAny ? .noMatch : .unreachable
+        }
+    }
+
+    private func fetch(from source: OnlineLyricsSource, query: LyricsLookupQuery) async -> LookupOutcome {
+        switch source {
+        case .lrclib:
+            return await fetchFromLRCLib(query: query)
+        case .lyricsPlus:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchLyricsPlus(query: query))
+        case .lrcRed:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchLrcRed(query: query, parseLRC: Self.parseSyncedLyrics))
+        case .unison:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchUnison(query: query, parseLRC: Self.parseSyncedLyrics))
+        case .netease:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchNetEase(query: query, parseLRC: Self.parseSyncedLyrics))
+        case .qqMusic:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchQQMusic(query: query, parseLRC: Self.parseSyncedLyrics))
+        case .kugou:
+            return Self.mapOutcome(await OnlineLyricsProviders.fetchKuGou(query: query, parseLRC: Self.parseSyncedLyrics))
+        }
+    }
+
+    private nonisolated static func mapOutcome(_ result: OnlineLyricsProviders.FetchResult) -> LookupOutcome {
+        switch result {
+        case .found(let lyrics): return .found(lyrics)
+        case .noMatch: return .noMatch
+        case .unreachable: return .unreachable
+        }
+    }
+
+    // MARK: - LRCLIB API
+
+    private func fetchFromLRCLib(query: LyricsLookupQuery) async -> LookupOutcome {
         // Album and duration are both optional. I checked /api/get against the
         // live service rather than assuming: it answers 200 with neither
         // parameter, and supplying an album only changes *which* record wins
         // (Bohemian Rhapsody returns id 19079 bare, 19080 with the album). So
         // the exact-match endpoint is worth trying for every track, not only
         // for one carrying a full set of tags.
-        guard let artistName = try? getArtistName(for: track), !artistName.isEmpty else {
-            print("⚠️ No artist tag - cannot look up lyrics")
-            return .noMatch
-        }
-        let albumName = (try? getAlbumName(for: track)) ?? nil
-        let duration = await knownDuration(of: track)
+        let artistName = query.artist
+        let albumName = query.album
+        let duration = query.duration
 
         var reachedServer = false
 
@@ -920,7 +1039,7 @@ actor LyricsManager {
         //    exactly the tracks whose tags are least likely to survive a search.
         var directHit: Lyrics?
         switch await fetchDirect(
-            trackName: track.title,
+            trackName: query.title,
             artistName: artistName,
             albumName: albumName,
             duration: duration
@@ -943,15 +1062,15 @@ actor LyricsManager {
         //    `first`, which happily returned a different song by a different
         //    artist whenever the tags were slightly off.
         let queries: [[URLQueryItem]] = [
-            [URLQueryItem(name: "track_name", value: track.title),
+            [URLQueryItem(name: "track_name", value: query.title),
              URLQueryItem(name: "artist_name", value: artistName)],
-            [URLQueryItem(name: "q", value: "\(track.title) \(artistName)")]
+            [URLQueryItem(name: "q", value: "\(query.title) \(artistName)")]
         ]
 
         var best: (candidate: LRCLibResponse, score: Double)?
 
-        queryLoop: for query in queries {
-            switch await search(query) {
+        queryLoop: for searchQuery in queries {
+            switch await search(searchQuery) {
             case .unreachable:
                 continue
             case .noMatch:
@@ -973,7 +1092,7 @@ actor LyricsManager {
                             || !(candidate.plainLyrics?.isEmpty ?? true) else { continue }
                     let score = Self.matchScore(
                         candidate: candidate,
-                        title: track.title,
+                        title: query.title,
                         artist: artistName,
                         album: albumName,
                         duration: duration
@@ -1013,144 +1132,367 @@ actor LyricsManager {
 
     // MARK: Alternate versions
 
-    /// One lyrics record lrclib holds for roughly this song.
+    /// One lyrics candidate offered by any enabled online source.
     struct LyricsCandidate: Identifiable, Equatable, Sendable {
-        let id: Int
+        enum Payload: Equatable, Sendable {
+            case lrclib(id: Int)
+            case lrcRed(isrc: String)
+            case netease(songId: Int)
+            case qqMusic(songmid: String)
+            case kugou(id: String, accesskey: String)
+            case prefetched(Lyrics)
+        }
+
+        let id: String
+        let source: Lyrics.LyricsSource
         let trackName: String
         let artistName: String
         let albumName: String
         let duration: TimeInterval
         let hasSyncedLyrics: Bool
         let isInstrumental: Bool
+        let payload: Payload
     }
 
-    /// Every record lrclib can offer for a track, best match first.
+    /// Candidates across every enabled online source for a track, best match first.
     ///
-    /// Automatic matching has to pick one and be silent about the rest, and
-    /// when it picks wrong - a live version, a cover, the wrong edit - there
-    /// was nothing the user could do about it. The search results were already
-    /// being fetched and thrown away; this hands them over instead.
+    /// Automatic matching picks one and stays silent about the rest, and when
+    /// it picks wrong - a live version, a cover, the wrong edit, or a source
+    /// with better timing - this hands over what every enabled provider found.
     func alternatives(for track: Track) async -> [LyricsCandidate] {
-        guard let artistName = try? getArtistName(for: track), !artistName.isEmpty else {
-            return []
-        }
-        let albumName = (try? getAlbumName(for: track)) ?? nil
-        let duration = await knownDuration(of: track)
+        guard let query = await buildLookupQuery(for: track) else { return [] }
+        let sources = enabledOnlineSources()
+        guard !sources.isEmpty else { return [] }
 
+        struct ScoredCandidate: Sendable {
+            let candidate: LyricsCandidate
+            let score: Double
+            let sourceRank: Int
+        }
+
+        let collected = await withTaskGroup(of: [ScoredCandidate].self) { group in
+            for (rank, source) in sources.enumerated() {
+                group.addTask {
+                    await self.candidates(from: source, query: query, sourceRank: rank)
+                        .map { ScoredCandidate(candidate: $0.candidate, score: $0.score, sourceRank: rank) }
+                }
+            }
+
+            var all: [ScoredCandidate] = []
+            for await batch in group {
+                all.append(contentsOf: batch)
+            }
+            return all
+        }
+
+        // Deliberately not filtered by `minimumMatchScore`: this list exists
+        // precisely for when the automatic choice was wrong, so a record the
+        // scorer rejected may be the one the user is looking for.
+        return collected
+            .sorted { lhs, rhs in
+                if abs(lhs.score - rhs.score) > 0.02 {
+                    return lhs.score > rhs.score
+                }
+                return lhs.sourceRank < rhs.sourceRank
+            }
+            .prefix(35)
+            .map(\.candidate)
+    }
+
+    private func candidates(
+        from source: OnlineLyricsSource,
+        query: LyricsLookupQuery,
+        sourceRank: Int
+    ) async -> [(candidate: LyricsCandidate, score: Double)] {
+        switch source {
+        case .lrclib:
+            return await lrclibCandidates(query: query)
+
+        case .lyricsPlus:
+            guard case .found(let lyrics) = await OnlineLyricsProviders.fetchLyricsPlus(query: query) else {
+                return []
+            }
+            let synced = !lyrics.syncedLyrics.isEmpty
+            let candidate = LyricsCandidate(
+                id: "lyricsPlus:\(query.title)|\(query.artist)",
+                source: .lyricsPlus,
+                trackName: query.title,
+                artistName: query.artist,
+                albumName: query.album ?? "",
+                duration: query.duration,
+                hasSyncedLyrics: synced,
+                isInstrumental: lyrics.isInstrumental,
+                payload: .prefetched(lyrics)
+            )
+            return [(candidate, synced ? 1.12 : 0.92)]
+
+        case .unison:
+            guard case .found(let lyrics) = await OnlineLyricsProviders.fetchUnison(query: query, parseLRC: Self.parseSyncedLyrics) else {
+                return []
+            }
+            let synced = !lyrics.syncedLyrics.isEmpty
+            let candidate = LyricsCandidate(
+                id: "unison:\(query.title)|\(query.artist)",
+                source: .unison,
+                trackName: query.title,
+                artistName: query.artist,
+                albumName: query.album ?? "",
+                duration: query.duration,
+                hasSyncedLyrics: synced,
+                isInstrumental: lyrics.isInstrumental,
+                payload: .prefetched(lyrics)
+            )
+            return [(candidate, synced ? 1.12 : 0.92)]
+
+        case .lrcRed:
+            let (hits, _) = await OnlineLyricsProviders.searchLrcRed(query: query)
+            return hits.prefix(8).map { hit in
+                let dur = hit.duration ?? 0
+                let score = LyricsMatchScorer.matchScore(
+                    candidateTitle: hit.title ?? "",
+                    candidateArtist: hit.artist ?? "",
+                    candidateAlbum: hit.album,
+                    candidateDuration: dur,
+                    targetTitle: query.title,
+                    targetArtist: query.artist,
+                    targetAlbum: query.album,
+                    targetDuration: query.duration
+                )
+                let bonus = LyricsMatchScorer.syncedBonus(hasSynced: true, candidateDuration: dur, targetDuration: query.duration)
+                let candidate = LyricsCandidate(
+                    id: "lrcRed:\(hit.isrc)",
+                    source: .lrcRed,
+                    trackName: hit.title ?? query.title,
+                    artistName: hit.artist ?? query.artist,
+                    albumName: hit.album ?? "",
+                    duration: dur,
+                    hasSyncedLyrics: true,
+                    isInstrumental: false,
+                    payload: .lrcRed(isrc: hit.isrc)
+                )
+                return (candidate, score + bonus)
+            }
+
+        case .netease:
+            let (songs, _) = await OnlineLyricsProviders.searchNetEase(query: query)
+            return songs.prefix(8).map { song in
+                let dur = song.durationSeconds
+                let score = LyricsMatchScorer.matchScore(
+                    candidateTitle: song.name,
+                    candidateArtist: song.artistName,
+                    candidateAlbum: song.album?.name,
+                    candidateDuration: dur,
+                    targetTitle: query.title,
+                    targetArtist: query.artist,
+                    targetAlbum: query.album,
+                    targetDuration: query.duration
+                )
+                let bonus = LyricsMatchScorer.syncedBonus(hasSynced: true, candidateDuration: dur, targetDuration: query.duration)
+                let candidate = LyricsCandidate(
+                    id: "netease:\(song.id)",
+                    source: .netease,
+                    trackName: song.name,
+                    artistName: song.artistName,
+                    albumName: song.album?.name ?? "",
+                    duration: dur,
+                    hasSyncedLyrics: true,
+                    isInstrumental: false,
+                    payload: .netease(songId: song.id)
+                )
+                return (candidate, score + bonus)
+            }
+
+        case .qqMusic:
+            let (songs, _) = await OnlineLyricsProviders.searchQQMusic(query: query)
+            return songs.prefix(8).map { song in
+                let dur = song.interval ?? 0
+                let score = LyricsMatchScorer.matchScore(
+                    candidateTitle: song.name,
+                    candidateArtist: song.artistName,
+                    candidateAlbum: song.album?.name,
+                    candidateDuration: dur,
+                    targetTitle: query.title,
+                    targetArtist: query.artist,
+                    targetAlbum: query.album,
+                    targetDuration: query.duration
+                )
+                let bonus = LyricsMatchScorer.syncedBonus(hasSynced: true, candidateDuration: dur, targetDuration: query.duration)
+                let candidate = LyricsCandidate(
+                    id: "qqMusic:\(song.mid)",
+                    source: .qqMusic,
+                    trackName: song.name,
+                    artistName: song.artistName,
+                    albumName: song.album?.name ?? "",
+                    duration: dur,
+                    hasSyncedLyrics: true,
+                    isInstrumental: false,
+                    payload: .qqMusic(songmid: song.mid)
+                )
+                return (candidate, score + bonus)
+            }
+
+        case .kugou:
+            let (items, _) = await OnlineLyricsProviders.searchKuGou(query: query)
+            return items.prefix(8).map { item in
+                let dur = item.durationSeconds
+                let score = LyricsMatchScorer.matchScore(
+                    candidateTitle: item.song ?? "",
+                    candidateArtist: item.singer ?? "",
+                    candidateAlbum: nil,
+                    candidateDuration: dur,
+                    targetTitle: query.title,
+                    targetArtist: query.artist,
+                    targetAlbum: query.album,
+                    targetDuration: query.duration
+                )
+                let bonus = LyricsMatchScorer.syncedBonus(hasSynced: true, candidateDuration: dur, targetDuration: query.duration)
+                let candidate = LyricsCandidate(
+                    id: "kugou:\(item.id):\(item.accesskey)",
+                    source: .kugou,
+                    trackName: item.song?.isEmpty == false ? item.song! : query.title,
+                    artistName: item.singer?.isEmpty == false ? item.singer! : query.artist,
+                    albumName: "",
+                    duration: dur,
+                    hasSyncedLyrics: true,
+                    isInstrumental: false,
+                    payload: .kugou(id: item.id, accesskey: item.accesskey)
+                )
+                return (candidate, score + bonus)
+            }
+        }
+    }
+
+    private func lrclibCandidates(query: LyricsLookupQuery) async -> [(candidate: LyricsCandidate, score: Double)] {
         var queries: [[URLQueryItem]] = []
-        if let albumName, !albumName.isEmpty {
+        if let albumName = query.album, !albumName.isEmpty {
             // Verified against the live service: /api/search does accept an
             // album, and it discriminates between records of the same song.
             queries.append([
-                URLQueryItem(name: "track_name", value: track.title),
-                URLQueryItem(name: "artist_name", value: artistName),
+                URLQueryItem(name: "track_name", value: query.title),
+                URLQueryItem(name: "artist_name", value: query.artist),
                 URLQueryItem(name: "album_name", value: albumName)
             ])
         }
         queries.append([
-            URLQueryItem(name: "track_name", value: track.title),
-            URLQueryItem(name: "artist_name", value: artistName)
+            URLQueryItem(name: "track_name", value: query.title),
+            URLQueryItem(name: "artist_name", value: query.artist)
         ])
-        queries.append([URLQueryItem(name: "q", value: "\(track.title) \(artistName)")])
+        queries.append([URLQueryItem(name: "q", value: "\(query.title) \(query.artist)")])
 
         var seen: Set<Int> = []
-        var scored: [(candidate: LyricsCandidate, score: Double, bonus: Double)] = []
+        var scored: [(candidate: LyricsCandidate, score: Double)] = []
 
-        for query in queries {
-            guard case .found(let results) = await search(query) else { continue }
+        for q in queries {
+            guard case .found(let results) = await search(q) else { continue }
 
             for response in results where !seen.contains(response.id) {
                 seen.insert(response.id)
+                let match = Self.matchScore(
+                    candidate: response,
+                    title: query.title,
+                    artist: query.artist,
+                    album: query.album,
+                    duration: query.duration
+                )
+                let bonus = Self.syncedBonus(for: response, target: query.duration)
                 scored.append((
                     LyricsCandidate(
-                        id: response.id,
+                        id: "lrclib:\(response.id)",
+                        source: .lrclib,
                         trackName: response.trackName,
                         artistName: response.artistName,
                         albumName: response.albumName,
                         duration: response.duration,
                         hasSyncedLyrics: Self.hasSynced(response),
-                        isInstrumental: response.instrumental
+                        isInstrumental: response.instrumental,
+                        payload: .lrclib(id: response.id)
                     ),
-                    Self.matchScore(
-                        candidate: response,
-                        title: track.title,
-                        artist: artistName,
-                        album: albumName,
-                        duration: duration
-                    ),
-                    Self.syncedBonus(for: response, target: duration)
+                    match + bonus
                 ))
             }
         }
 
-        // Deliberately not filtered by `minimumMatchScore`: this list exists
-        // precisely for when the automatic choice was wrong, so a record the
-        // scorer rejected may be the one the user is looking for. Synced
-        // records still sort above plain ones of equal quality.
-        return scored
-            .sorted { ($0.score + $0.bonus) > ($1.score + $1.bonus) }
-            .prefix(25)
-            .map(\.candidate)
+        return scored.sorted { $0.score > $1.score }.prefix(15).map { $0 }
     }
 
-    /// Adopts a specific lrclib record and keeps it for offline use.
+    /// Adopts a specific candidate from any online provider and keeps it for
+    /// offline use.
     ///
-    /// Uses /api/get/{id}, which the automatic path never touches. Writing it
-    /// through the normal cache is what makes the choice stick: every later
-    /// lookup is a cache hit, so it survives relaunches without any separate
-    /// notion of a "user override" to keep in sync.
+    /// Writing it through the normal cache is what makes the choice stick:
+    /// every later lookup is a cache hit, so it survives relaunches without
+    /// any separate notion of a "user override" to keep in sync.
     @discardableResult
-    func useAlternative(_ id: Int, for track: Track) async -> Lyrics? {
-        let components = URLComponents(string: "\(baseURL)/get/\(id)")
+    func useAlternative(_ candidate: LyricsCandidate, for track: Track) async -> Lyrics? {
+        let fetched: Lyrics?
 
-        guard case .found(let response) = await perform(components, decoding: LRCLibResponse.self) else {
-            return nil
+        switch candidate.payload {
+        case .prefetched(let lyrics):
+            fetched = lyrics
+
+        case .lrclib(let id):
+            let components = URLComponents(string: "\(baseURL)/get/\(id)")
+            if case .found(let response) = await perform(components, decoding: LRCLibResponse.self) {
+                fetched = parseLRCLibResponse(response)
+            } else {
+                fetched = nil
+            }
+
+        case .lrcRed(let isrc):
+            if case .found(let lyrics) = await OnlineLyricsProviders.fetchLrcRedLyrics(isrc: isrc, parseLRC: Self.parseSyncedLyrics) {
+                fetched = lyrics
+            } else {
+                fetched = nil
+            }
+
+        case .netease(let songId):
+            if case .found(let lyrics) = await OnlineLyricsProviders.fetchNetEaseLyrics(songId: songId, parseLRC: Self.parseSyncedLyrics) {
+                fetched = lyrics
+            } else {
+                fetched = nil
+            }
+
+        case .qqMusic(let songmid):
+            if case .found(let lyrics) = await OnlineLyricsProviders.fetchQQMusicLyrics(songmid: songmid, parseLRC: Self.parseSyncedLyrics) {
+                fetched = lyrics
+            } else {
+                fetched = nil
+            }
+
+        case .kugou(let id, let accesskey):
+            if case .found(let lyrics) = await OnlineLyricsProviders.fetchKuGouLyrics(id: id, accesskey: accesskey, parseLRC: Self.parseSyncedLyrics) {
+                fetched = lyrics
+            } else {
+                fetched = nil
+            }
         }
 
-        let lyrics = parseLRCLibResponse(response)
+        guard let lyrics = fetched else { return nil }
         await store(lyrics, for: track.stableId)
-        print("📝 Adopted lrclib record \(id) for: \(track.title)")
+        print("📝 Adopted \(candidate.source.displayName ?? candidate.source.rawValue) candidate \(candidate.id) for: \(track.title)")
         return lyrics
     }
 
     // MARK: Scoring
 
-    /// Below this a candidate is not this song, and showing it would be worse
-    /// than showing nothing.
-    private static let minimumMatchScore = 0.62
-    /// Good enough to stop looking for a better one.
-    private static let confidentMatchScore = 0.85
+    private static let minimumMatchScore = LyricsMatchScorer.minimumMatchScore
+    private static let confidentMatchScore = LyricsMatchScorer.confidentMatchScore
 
     private static func hasSynced(_ response: LRCLibResponse) -> Bool {
         !(response.syncedLyrics?.isEmpty ?? true)
     }
 
-    /// How far a synced record's running time may stray from ours before its
-    /// timestamps are unusable. lrclib's own /api/get tolerance is 2s; a little
-    /// more absorbs differing silence at the ends without admitting another
-    /// edit of the song.
-    private static let syncedDurationTolerance: TimeInterval = 4
-
     private static func isSyncCompatible(_ candidate: Double, _ target: Double) -> Bool {
-        // Nothing to compare against: as before, take the record on trust.
-        guard target > 0, candidate > 0 else { return true }
-        return abs(candidate - target) <= syncedDurationTolerance
+        LyricsMatchScorer.isSyncCompatible(candidate, target)
     }
 
-    /// The preference for synced lyrics. It used to be a flat 0.15 - more than
-    /// the whole duration component can move a score - so a synced record of
-    /// a different recording beat a plain one of this one. Now it is earned
-    /// only by a record that is the same length to within lrclib's tolerance.
     private static func syncedBonus(for response: LRCLibResponse, target: Double) -> Double {
-        guard hasSynced(response) else { return 0 }
-        guard target > 0, response.duration > 0 else { return 0.15 }
-        return abs(response.duration - target) <= 2 ? 0.15 : 0
+        LyricsMatchScorer.syncedBonus(hasSynced: hasSynced(response), candidateDuration: response.duration, targetDuration: target)
     }
 
     /// The track's running time in seconds, or 0 when it cannot be had.
     ///
     /// `durationMs` is missing for rows the scanner could not time, and
-    /// without it neither the duration filter nor lrclib's exact-match query
+    /// without it neither the duration filter nor exact-match queries
     /// can do anything - which is how wrong-length synced lyrics got through.
     /// AVFoundation can usually tell from the header alone.
     private func knownDuration(of track: Track) async -> Double {
@@ -1174,94 +1516,16 @@ actor LyricsManager {
         album: String?,
         duration: Double
     ) -> Double {
-        let titleScore = similarity(candidate.trackName, title)
-        let artistScore = similarity(candidate.artistName, artist)
-
-        // A different artist is a different song, whatever the title says.
-        guard artistScore >= 0.5 else { return 0 }
-
-        // Nor is a title with essentially nothing in common, however well the
-        // artist and the running time line up - that is just another track from
-        // the same album.
-        guard titleScore >= 0.34 else { return 0 }
-
-        // A recording this far from ours is a different one: a live take, an
-        // extended mix, or simply the wrong entry. The words might still be
-        // right, but synced timestamps from it would be nonsense, and from here
-        // there is no telling which of the two we are about to accept.
-        if duration > 0, candidate.duration > 0, abs(candidate.duration - duration) > 25 {
-            return 0
-        }
-
-        var score = titleScore * 0.45 + artistScore * 0.35 + durationScore(candidate.duration, duration) * 0.20
-
-        // Album agreement is a bonus, never a requirement: lrclib's album names
-        // come from whoever uploaded the lyrics.
-        if let album, !album.isEmpty, similarity(candidate.albumName, album) >= 0.8 {
-            score += 0.05
-        }
-
-        return min(score, 1)
-    }
-
-    private static func durationScore(_ candidate: Double, _ target: Double) -> Double {
-        // No duration to compare against - stay neutral rather than punishing.
-        guard target > 0, candidate > 0 else { return 0.5 }
-
-        let delta = abs(candidate - target)
-        if delta <= 2 { return 1 }          // lrclib's own tolerance for /api/get
-        if delta >= 15 { return 0 }
-        return 1 - ((delta - 2) / 13)
-    }
-
-    /// 1 for the same string once decoration is discounted, tapering to 0.
-    private static func similarity(_ lhs: String, _ rhs: String) -> Double {
-        let a = matchKey(lhs)
-        let b = matchKey(rhs)
-
-        guard !a.isEmpty, !b.isEmpty else { return 0 }
-        if a == b { return 1 }
-
-        let aTokens = Set(a.split(separator: " "))
-        let bTokens = Set(b.split(separator: " "))
-        guard !aTokens.isEmpty, !bTokens.isEmpty else { return 0 }
-
-        // One title containing the other is the normal shape of "Song" vs
-        // "Song (Radio Edit)" once the parenthetical survived stripping.
-        if aTokens.isSubset(of: bTokens) || bTokens.isSubset(of: aTokens) {
-            return 0.9
-        }
-
-        let overlap = Double(aTokens.intersection(bTokens).count)
-        return overlap / Double(aTokens.union(bTokens).count)
-    }
-
-    /// Comparison form of a title or artist: lower-cased, accent-folded, and
-    /// stripped of the decoration tag editors and stores add - featured
-    /// artists, remaster and edition markers, bracketed qualifiers - none of
-    /// which lrclib's contributors spell the same way we do.
-    private static func matchKey(_ raw: String) -> String {
-        var value = raw.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-
-        // "feat." in any of its spellings, to the end of its clause.
-        value = value.replacingOccurrences(
-            of: #"[\(\[]?\s*(feat|ft|featuring|with)\.?\s+[^\)\]]*[\)\]]?"#,
-            with: " ",
-            options: [.regularExpression]
+        LyricsMatchScorer.matchScore(
+            candidateTitle: candidate.trackName,
+            candidateArtist: candidate.artistName,
+            candidateAlbum: candidate.albumName,
+            candidateDuration: candidate.duration,
+            targetTitle: title,
+            targetArtist: artist,
+            targetAlbum: album,
+            targetDuration: duration
         )
-
-        // Trailing edition markers, whether parenthesised or after a dash.
-        value = value.replacingOccurrences(
-            of: #"[\(\[\-]\s*[^\)\]]*\b(remaster(ed)?|remix|version|edit|mono|stereo|deluxe|bonus|live|instrumental|explicit|clean|anniversary|expanded|reissue)\b[^\)\]]*[\)\]]?"#,
-            with: " ",
-            options: [.regularExpression]
-        )
-
-        // Everything that is not a letter, digit or space, then collapse runs.
-        value = value.replacingOccurrences(of: #"[^\p{L}\p{N}\s]"#, with: " ", options: [.regularExpression])
-        value = value.replacingOccurrences(of: #"\s+"#, with: " ", options: [.regularExpression])
-
-        return value.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: Requests
@@ -1366,17 +1630,10 @@ actor LyricsManager {
     }
 
     private func parseLyrics(_ text: String, source: Lyrics.LyricsSource) -> Lyrics {
-        // Check if lyrics are synced (contain timestamps like [00:12.34] or [00:12.345])
-        let timestampPattern = #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#
-        let hasSyncedLyrics = text.range(of: timestampPattern, options: .regularExpression) != nil
-
-        if hasSyncedLyrics {
-            let syncedLines = parseSyncedLyrics(text)
-            let plainText = syncedLines.map { $0.text }.joined(separator: "\n")
-            return Lyrics(plainLyrics: plainText, syncedLyrics: syncedLines, isInstrumental: false, source: source)
-        } else {
-            return Lyrics(plainLyrics: text, syncedLyrics: [], isInstrumental: false, source: source)
+        if let parsed = LyricsTextUtilities.parseAuto(text, source: source, parseLRC: Self.parseSyncedLyrics) {
+            return parsed
         }
+        return Lyrics(plainLyrics: text, syncedLyrics: [], isInstrumental: false, source: source)
     }
 
     private nonisolated static let leadingTimestampRegex = try? NSRegularExpression(
@@ -1397,7 +1654,7 @@ actor LyricsManager {
     /// `[offset:N]`, which shifts the whole file by N ms (positive = lyrics
     /// earlier), was ignored, so files that rely on it ran late or early by
     /// exactly that much.
-    private func parseSyncedLyrics(_ lrcText: String) -> [LyricsLine] {
+    nonisolated static func parseSyncedLyrics(_ lrcText: String) -> [LyricsLine] {
         guard let timestampRegex = Self.leadingTimestampRegex else { return [] }
 
         let offset = Self.fileOffset(in: lrcText)
@@ -1531,10 +1788,17 @@ actor LyricsManager {
         var syncedLines: [LyricsLine] = []
 
         if let syncedText = response.syncedLyrics {
-            syncedLines = parseSyncedLyrics(syncedText)
+            let parsed = Self.parseSyncedLyrics(syncedText)
+            if !LyricsTextUtilities.hasFlatTimestamps(parsed) {
+                syncedLines = parsed
+            }
         }
 
-        return Lyrics(plainLyrics: plainLyrics, syncedLyrics: syncedLines, isInstrumental: false, source: .lrclib)
+        let finalPlain = plainLyrics.isEmpty && !syncedLines.isEmpty
+            ? syncedLines.map(\.text).joined(separator: "\n")
+            : plainLyrics
+
+        return Lyrics(plainLyrics: finalPlain, syncedLyrics: syncedLines, isInstrumental: false, source: .lrclib)
     }
 
     // MARK: - Disk Cache
@@ -1620,7 +1884,7 @@ actor LyricsManager {
         getLyricsCacheDirectory()?.appendingPathComponent("\(trackId).miss")
     }
 
-    private func isMissRemembered(for stableId: String) -> Bool {
+    private func isMissRemembered(for stableId: String, enabledSources: [OnlineLyricsSource]) -> Bool {
         guard let url = missFileURL(trackId: stableId),
               let attributes = try? fileManager.attributesOfItem(atPath: url.path),
               let recordedAt = attributes[.modificationDate] as? Date else {
@@ -1632,12 +1896,23 @@ actor LyricsManager {
             return false
         }
 
-        return true
+        // Legacy empty `.miss` files predate multi-source lookup (LRCLIB only),
+        // and enabling a new source in Settings should immediately retry any
+        // track that missed before that source was tried.
+        guard let data = try? Data(contentsOf: url),
+              let recorded = String(data: data, encoding: .utf8),
+              !recorded.isEmpty else {
+            return false
+        }
+        let tried = Set(recorded.split(separator: ",").map(String.init))
+        let needed = Set(enabledSources.map(\.rawValue))
+        return needed.isSubset(of: tried)
     }
 
-    private func rememberMiss(for stableId: String) async {
+    private func rememberMiss(for stableId: String, sources: [OnlineLyricsSource]) async {
         guard let url = missFileURL(trackId: stableId) else { return }
-        try? Data().write(to: url, options: .atomic)
+        let payload = sources.map(\.rawValue).joined(separator: ",")
+        try? Data(payload.utf8).write(to: url, options: .atomic)
     }
 
     private func forgetMiss(for stableId: String) {
@@ -1727,6 +2002,13 @@ actor LyricsManager {
         if movedCount > 0 {
             print("🔁 Lyrics cache: re-keyed \(movedCount) entr(ies)")
         }
+    }
+
+    /// Clears all cached lyrics from memory and disk (issue #133).
+    func clearAllCache() async {
+        cache.removeAll()
+        noSidecarFolderDates.removeAll()
+        await clearDiskCache()
     }
 
     private func clearDiskCache() async {

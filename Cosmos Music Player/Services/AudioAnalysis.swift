@@ -68,11 +68,34 @@ enum AudioAnalyzer {
     nonisolated private static func avFoundationExcerpt(_ url: URL) -> [Float]? {
         guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false) else { return nil }
         let format = file.processingFormat
-        guard format.sampleRate > 0, file.length > 0 else { return nil }
+        guard format.sampleRate.isFinite, format.sampleRate > 0, format.sampleRate <= 1_000_000,
+              format.channelCount > 0, format.channelCount <= 32,
+              file.length > 0 else { return nil }
         let range = excerptRange(length: file.length, rate: format.sampleRate)
-        guard range.count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)) else { return nil }
-        file.framePosition = range.start
-        guard (try? file.read(into: buffer, frameCount: AVAudioFrameCount(range.count))) != nil else { return nil }
+        guard range.count > 0, range.count <= Int64(UInt32.max),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)) else { return nil }
+        // `AVAudioFile.framePosition` calls ExtAudioFileSeek and raises an
+        // Objective-C NSException via `_AVAE_CheckNoErr` on corrupt/truncated
+        // or inaccurate-VBR files. Catch it and return nil so `excerpt(of:)`
+        // falls back cleanly to SFBAudioEngine's decoder.
+        if range.start > 0 {
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    file.framePosition = range.start
+                }
+            } catch {
+                return nil
+            }
+        }
+        var readSucceeded = false
+        do {
+            try ObjCExceptionCatcher.tryCatch {
+                readSucceeded = (try? file.read(into: buffer, frameCount: AVAudioFrameCount(range.count))) != nil
+            }
+        } catch {
+            return nil
+        }
+        guard readSucceeded, buffer.frameLength > 0 else { return nil }
         return mono(buffer)
     }
 
@@ -94,14 +117,16 @@ enum AudioAnalyzer {
         }
         defer { try? decoder.close() }
         let format = decoder.processingFormat
-        guard format.sampleRate > 0 else { return nil }
+        guard format.sampleRate.isFinite, format.sampleRate > 0, format.sampleRate <= 1_000_000,
+              format.channelCount > 0, format.channelCount <= 32 else { return nil }
         // Length unknown (some Ogg streams): the opening seconds will do.
         let length = decoder.length > 0 ? decoder.length : Int64(format.sampleRate * excerptSeconds)
         var range = excerptRange(length: length, rate: format.sampleRate)
         if range.start > 0, !decoder.supportsSeeking || (try? decoder.seek(to: range.start)) == nil {
             range.start = 0
         }
-        guard range.count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)),
+        guard range.count > 0, range.count <= Int64(UInt32.max),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)),
               (try? decoder.decode(into: buffer, length: AVAudioFrameCount(range.count))) != nil else { return nil }
         return mono(buffer)
     }
@@ -111,13 +136,17 @@ enum AudioAnalyzer {
     /// count, DSD's 352.8 kHz - so each decoder needs no case of its own.
     nonisolated private static func mono(_ buffer: AVAudioPCMBuffer) -> [Float]? {
         guard buffer.frameLength > 0,
+              buffer.format.sampleRate.isFinite, buffer.format.sampleRate > 0,
+              buffer.format.channelCount > 0,
               let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: buffer.format, to: target) else { return nil }
         converter.downmix = true
         // The lowest quality resampler is the fastest, and what is measured
         // here (level, centroid, onsets) does not hear its small aliasing.
         converter.sampleRateConverterQuality = AVAudioQuality.min.rawValue
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * sampleRate / buffer.format.sampleRate) + 2048
+        let estimatedFrames = Double(buffer.frameLength) * sampleRate / buffer.format.sampleRate
+        guard estimatedFrames.isFinite, estimatedFrames >= 0, estimatedFrames < Double(UInt32.max - 2048) else { return nil }
+        let capacity = AVAudioFrameCount(estimatedFrames) + 2048
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
         var supplied = false
         var error: NSError?
@@ -430,23 +459,63 @@ final class AudioAnalysisScheduler {
         trickleIfIdle()
     }
 
+    /// Cancels any analysis running or scheduled (when mixes are turned off).
+    func stop() {
+        trickleTask?.cancel()
+        trickleTask = nil
+        trickleToken = nil
+        batchTask?.cancel()
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+    }
+
     /// Asks iOS for a background run while there are songs left to analyse.
     func schedule() {
+        guard MixStore.isEnabled else {
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.taskIdentifier)
+            return
+        }
+        // Never cold-open the app-group database when entering the background
+        // on a silent launch (0xdead10cc). If the database was never opened in
+        // this session, any previously submitted request remains intact.
+        guard DatabaseManager.isInitialized else { return }
+
+        var holdReleased = false
+        let releaseHold: @MainActor () -> Void = {
+            guard !holdReleased else { return }
+            holdReleased = true
+            DatabaseSuspensionCoordinator.shared.endHold()
+        }
+        let bgToken = MainActorBackgroundTaskToken(name: "AudioAnalysisSchedule") {
+            releaseHold()
+        }
+        guard bgToken.isValid else { return }
+        DatabaseSuspensionCoordinator.shared.beginHold()
+
         Task.detached(priority: .background) {
-            guard let pending = try? DatabaseManager.shared.tracksAwaitingAnalysis(after: 0, limit: 1), !pending.isEmpty else { return }
-            let request = BGProcessingTaskRequest(identifier: AudioAnalysisScheduler.taskIdentifier)
-            request.requiresExternalPower = true
-            request.requiresNetworkConnectivity = false
-            request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-            do {
-                try BGTaskScheduler.shared.submit(request)
-            } catch {
-                print("⚠️ Audio analysis: could not schedule a background run: \(error)")
+            let hasPending = ((try? DatabaseManager.shared.tracksAwaitingAnalysis(after: 0, limit: 1)) ?? []).isEmpty == false
+            if hasPending {
+                let request = BGProcessingTaskRequest(identifier: AudioAnalysisScheduler.taskIdentifier)
+                request.requiresExternalPower = true
+                request.requiresNetworkConnectivity = false
+                request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+                do {
+                    try BGTaskScheduler.shared.submit(request)
+                } catch {
+                    print("⚠️ Audio analysis: could not schedule a background run: \(error)")
+                }
+            }
+            await MainActor.run {
+                releaseHold()
+                bgToken.end()
             }
         }
     }
 
     private func run(_ box: BackgroundTaskBox) {
+        guard MixStore.isEnabled else {
+            box.task.setTaskCompleted(success: true)
+            return
+        }
         // The app is in the background, where the database is suspended
         // whenever nothing plays; this run needs it until it ends.
         DatabaseSuspensionCoordinator.shared.beginHold()
@@ -493,8 +562,8 @@ final class AudioAnalysisScheduler {
 
     /// A few songs at a time while the app is open and idle on the charger,
     /// a pause between batches; stops as soon as any of that changes.
-    private func trickleIfIdle() {
-        guard trickleTask == nil, deviceAllows, UIApplication.shared.applicationState == .active else { return }
+    func trickleIfIdle() {
+        guard MixStore.isEnabled, trickleTask == nil, deviceAllows, UIApplication.shared.applicationState == .active else { return }
         // Going to the background cancels and clears this task; becoming
         // active again can start a new one before the cancelled one winds
         // down. Its defer must not clear its successor, or a third trickle
@@ -623,7 +692,7 @@ final class AudioAnalysisScheduler {
     /// Between two songs: whether to go on, waiting out a track load or
     /// queue advance - the moments playback cannot afford a busy disk.
     private func mayContinue(foreground: Bool) async -> Bool {
-        if Task.isCancelled || LibraryIndexer.shared.isIndexing { return false }
+        if Task.isCancelled || !MixStore.isEnabled || LibraryIndexer.shared.isIndexing { return false }
         if ProcessInfo.processInfo.isLowPowerModeEnabled
             || ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue { return false }
         let player = PlayerEngine.shared

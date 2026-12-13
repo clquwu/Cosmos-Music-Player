@@ -7,6 +7,24 @@
 
 import SwiftUI
 
+/// Standalone modal presentation of the equalizer, with its own navigation bar and Done button.
+struct EQSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            EQSettingsView()
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(Localized.done) {
+                            dismiss()
+                        }
+                    }
+                }
+        }
+    }
+}
+
 struct EQSettingsView: View {
     @StateObject private var eqManager = EQManager.shared
     @Environment(\.dismiss) private var dismiss

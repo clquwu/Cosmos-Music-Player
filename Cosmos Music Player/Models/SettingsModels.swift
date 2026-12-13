@@ -2,6 +2,14 @@ import Foundation
 import SwiftUI
 import UIKit
 
+enum CosmosInterfaceStyle: String, CaseIterable, Identifiable {
+    case expressive, clean
+
+    static let storageKey = "cosmos.interfaceStyle"
+    var id: String { rawValue }
+    var title: String { self == .expressive ? Localized.expressive : Localized.cleanStyle }
+}
+
 extension Notification.Name {
     /// Posted only when Cosmos UI settings change. Playback persistence also
     /// writes to UserDefaults, so views must not observe the broad
@@ -278,6 +286,69 @@ struct HomeSectionItem: Codable, Identifiable, Equatable {
     ]
 }
 
+enum OnlineLyricsSource: String, Codable, CaseIterable, Identifiable, Sendable {
+    case unison
+    case lyricsPlus
+    case lrcRed
+    case lrclib
+    case netease
+    case qqMusic
+    case kugou
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .lrclib: return "LRCLIB"
+        case .lyricsPlus: return "LyricsPlus"
+        case .lrcRed: return "Lrc.Red"
+        case .unison: return "Unison"
+        case .netease: return "NetEase"
+        case .qqMusic: return "QQ Music"
+        case .kugou: return "KuGou"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .lrclib: return Localized.lyricsSourceDescLrclib
+        case .lyricsPlus: return Localized.lyricsSourceDescLyricsPlus
+        case .lrcRed: return Localized.lyricsSourceDescLrcRed
+        case .unison: return Localized.lyricsSourceDescUnison
+        case .netease: return Localized.lyricsSourceDescNetease
+        case .qqMusic: return Localized.lyricsSourceDescQQMusic
+        case .kugou: return Localized.lyricsSourceDescKugou
+        }
+    }
+
+    var lyricsSource: Lyrics.LyricsSource {
+        switch self {
+        case .lrclib: return .lrclib
+        case .lyricsPlus: return .lyricsPlus
+        case .lrcRed: return .lrcRed
+        case .unison: return .unison
+        case .netease: return .netease
+        case .qqMusic: return .qqMusic
+        case .kugou: return .kugou
+        }
+    }
+}
+
+struct LyricsSourcePreference: Codable, Identifiable, Equatable, Sendable {
+    let source: OnlineLyricsSource
+    var isEnabled: Bool
+
+    var id: OnlineLyricsSource { source }
+
+    static let defaultPreferences: [LyricsSourcePreference] =
+        OnlineLyricsSource.allCases.map { LyricsSourcePreference(source: $0, isEnabled: true) }
+}
+
+private struct RawLyricsSourcePreference: Decodable {
+    let source: String
+    let isEnabled: Bool
+}
+
 struct DeleteSettings: Codable {
     var hasShownDeletePopup: Bool = false
     var minimalistIcons: Bool = false
@@ -290,9 +361,12 @@ struct DeleteSettings: Codable {
     var dsdPlaybackMode: DSDPlaybackMode = .pcm
     var deleteFromLibraryOnly: Bool = true
     var lastLibraryScanDate: Date? = nil
-    var autoCreateFolderPlaylists: Bool = true
+    var autoCreateFolderPlaylists: Bool = false
     var showLyricsButton: Bool = true
-    var showSleepTimerButton: Bool = false
+    var showSleepTimerButton: Bool = true
+    /// The playback-speed button in the player's bottom row. Off by default
+    /// like the sleep timer's; the speed is always in the player's "…" menu.
+    var showPlaybackSpeedButton: Bool = false
     var libraryScanInterval: LibraryScanInterval = .daily
     var artistListMode: ArtistListMode = .albumArtists
     /// Whether tapping a row while a search is narrowing a list queues the
@@ -310,6 +384,8 @@ struct DeleteSettings: Codable {
 
     // Home screen section visibility & order
     var homeSections: [HomeSectionItem] = HomeSectionItem.defaultSections
+    /// Online lyrics providers in priority order, with per-source enable flags.
+    var lyricsSources: [LyricsSourcePreference] = LyricsSourcePreference.defaultPreferences
 
     init() {}
 
@@ -329,9 +405,10 @@ struct DeleteSettings: Codable {
         // should always be an explicit opt-in
         deleteFromLibraryOnly = try container.decodeIfPresent(Bool.self, forKey: .deleteFromLibraryOnly) ?? true
         lastLibraryScanDate = try container.decodeIfPresent(Date.self, forKey: .lastLibraryScanDate)
-        autoCreateFolderPlaylists = try container.decodeIfPresent(Bool.self, forKey: .autoCreateFolderPlaylists) ?? true
+        autoCreateFolderPlaylists = try container.decodeIfPresent(Bool.self, forKey: .autoCreateFolderPlaylists) ?? false
         showLyricsButton = try container.decodeIfPresent(Bool.self, forKey: .showLyricsButton) ?? true
-        showSleepTimerButton = try container.decodeIfPresent(Bool.self, forKey: .showSleepTimerButton) ?? false
+        showSleepTimerButton = try container.decodeIfPresent(Bool.self, forKey: .showSleepTimerButton) ?? true
+        showPlaybackSpeedButton = try container.decodeIfPresent(Bool.self, forKey: .showPlaybackSpeedButton) ?? false
         // Both default to the tidier behaviour rather than the historical one:
         // rescanning a large library on nearly every launch, and listing every
         // featured guest alongside the album artists, were the reported bugs.
@@ -349,14 +426,47 @@ struct DeleteSettings: Codable {
             decoded.append(defaultSection)
         }
         homeSections = decoded
+
+        if let rawSources = try container.decodeIfPresent([RawLyricsSourcePreference].self, forKey: .lyricsSources) {
+            var seen: Set<OnlineLyricsSource> = []
+            var parsed: [LyricsSourcePreference] = []
+            for item in rawSources {
+                guard let source = OnlineLyricsSource(rawValue: item.source), !seen.contains(source) else {
+                    continue
+                }
+                seen.insert(source)
+                parsed.append(LyricsSourcePreference(source: source, isEnabled: item.isEnabled))
+            }
+            // If the user explicitly turned off every source they knew about,
+            // keep newly introduced sources off too instead of re-enabling
+            // network lookups behind their back.
+            let enableNew = parsed.isEmpty || parsed.contains(where: \.isEnabled)
+            for source in OnlineLyricsSource.allCases where !seen.contains(source) {
+                parsed.append(LyricsSourcePreference(source: source, isEnabled: enableNew))
+            }
+            lyricsSources = parsed
+        } else {
+            lyricsSources = LyricsSourcePreference.defaultPreferences
+        }
     }
 
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var cachedSettings: DeleteSettings?
+    private nonisolated(unsafe) static var cachedExcludedTracks: [String: ExcludedTrack]?
+
     static func load() -> DeleteSettings {
-        guard let data = UserDefaults.standard.data(forKey: "DeleteSettings"),
-              let settings = try? JSONDecoder().decode(DeleteSettings.self, from: data) else {
-            return DeleteSettings()
+        if let cached = cacheLock.withLock({ cachedSettings }) {
+            return cached
         }
-        return settings
+        let decoded: DeleteSettings
+        if let data = UserDefaults.standard.data(forKey: "DeleteSettings"),
+           let settings = try? JSONDecoder().decode(DeleteSettings.self, from: data) {
+            decoded = settings
+        } else {
+            decoded = DeleteSettings()
+        }
+        cacheLock.withLock { cachedSettings = decoded }
+        return decoded
     }
 
     func save() {
@@ -365,6 +475,7 @@ struct DeleteSettings: Codable {
 
         if let data = try? JSONEncoder().encode(settings) {
             UserDefaults.standard.set(data, forKey: "DeleteSettings")
+            Self.cacheLock.withLock { Self.cachedSettings = settings }
             let notify = {
                 NotificationCenter.default.post(name: .cosmosSettingsDidChange, object: nil)
             }
@@ -394,41 +505,53 @@ struct DeleteSettings: Codable {
     private static let excludedTrackDetailsKey = "ExcludedTrackDetails"
 
     static func addExcludedTrack(_ stableId: String, path: String? = nil, modificationDate: Int64? = nil) {
-        var excluded = excludedTracks()
-        excluded[stableId] = ExcludedTrack(
-            path: path,
-            modificationDate: modificationDate,
-            fileIdentity: path.flatMap { exclusionFileIdentity(atPath: $0) }
-        )
-        saveExcludedTracks(excluded)
+        let identity = path.flatMap { exclusionFileIdentity(atPath: $0) }
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            excluded[stableId] = ExcludedTrack(
+                path: path,
+                modificationDate: modificationDate,
+                fileIdentity: identity
+            )
+            saveExcludedTracksUnlocked(excluded)
+        }
     }
 
     static func isTrackExcluded(_ stableId: String) -> Bool {
-        return excludedTracks()[stableId] != nil
+        cacheLock.withLock {
+            loadExcludedTracksUnlocked()[stableId] != nil
+        }
     }
 
     static func removeExcludedTrack(_ stableId: String) {
-        var excluded = excludedTracks()
-        guard excluded.removeValue(forKey: stableId) != nil else { return }
-        saveExcludedTracks(excluded)
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            guard excluded.removeValue(forKey: stableId) != nil else { return }
+            saveExcludedTracksUnlocked(excluded)
+        }
     }
 
     static func excludedTrackDetails(_ stableId: String) -> ExcludedTrack? {
-        return excludedTracks()[stableId]
+        cacheLock.withLock {
+            loadExcludedTracksUnlocked()[stableId]
+        }
     }
 
     /// Records what an exclusion refers to, for entries written before those
     /// details were stored. Without this a legacy exclusion could never be
     /// resolved either way.
     static func adoptExclusionDetails(_ stableId: String, path: String, modificationDate: Int64?) {
-        var excluded = excludedTracks()
-        guard excluded[stableId] != nil else { return }
-        excluded[stableId] = ExcludedTrack(
-            path: path,
-            modificationDate: modificationDate,
-            fileIdentity: exclusionFileIdentity(atPath: path)
-        )
-        saveExcludedTracks(excluded)
+        let identity = exclusionFileIdentity(atPath: path)
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            guard excluded[stableId] != nil else { return }
+            excluded[stableId] = ExcludedTrack(
+                path: path,
+                modificationDate: modificationDate,
+                fileIdentity: identity
+            )
+            saveExcludedTracksUnlocked(excluded)
+        }
     }
 
     /// An opaque identity for the file currently occupying a path.
@@ -485,25 +608,34 @@ struct DeleteSettings: Codable {
         identity?.hasPrefix("inode:") ?? false
     }
 
-    private static func excludedTracks() -> [String: ExcludedTrack] {
+    private static func loadExcludedTracksUnlocked() -> [String: ExcludedTrack] {
+        if let cached = cachedExcludedTracks {
+            return cached
+        }
+
         if let data = UserDefaults.standard.data(forKey: excludedTrackDetailsKey),
            let decoded = try? JSONDecoder().decode([String: ExcludedTrack].self, from: data) {
+            cachedExcludedTracks = decoded
             return decoded
         }
 
         // Migrate the original flat list of ids. Their files cannot be located
         // any more, so they carry no details until a scan adopts them.
         let legacy = UserDefaults.standard.stringArray(forKey: excludedTracksKey) ?? []
-        guard !legacy.isEmpty else { return [:] }
+        guard !legacy.isEmpty else {
+            cachedExcludedTracks = [:]
+            return [:]
+        }
         var migrated: [String: ExcludedTrack] = [:]
         for stableId in legacy {
             migrated[stableId] = ExcludedTrack(path: nil, modificationDate: nil, fileIdentity: nil)
         }
-        saveExcludedTracks(migrated)
+        saveExcludedTracksUnlocked(migrated)
         return migrated
     }
 
-    private static func saveExcludedTracks(_ excluded: [String: ExcludedTrack]) {
+    private static func saveExcludedTracksUnlocked(_ excluded: [String: ExcludedTrack]) {
+        cachedExcludedTracks = excluded
         guard let data = try? JSONEncoder().encode(excluded) else { return }
         UserDefaults.standard.set(data, forKey: excludedTrackDetailsKey)
         // Keep the legacy key in step for anything still reading it directly.

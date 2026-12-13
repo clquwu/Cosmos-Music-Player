@@ -65,7 +65,10 @@ struct TrackBulkActionsModifier: ViewModifier {
                             .disabled(selectedTracks.isEmpty)
                             Divider()
                             Button(role: .destructive, action: { showDeleteConfirmation = true }) {
-                                Label(Localized.deleteFiles, systemImage: "trash")
+                                Label(
+                                    settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFiles,
+                                    systemImage: settings.deleteFromLibraryOnly ? "minus.circle" : "trash"
+                                )
                             }
                             .disabled(selectedTracks.isEmpty)
                         } label: {
@@ -90,11 +93,18 @@ struct TrackBulkActionsModifier: ViewModifier {
                 )
                 .accentColor(settings.backgroundColorChoice.color)
             }
-            .alert(Localized.deleteFilesConfirmation, isPresented: $showDeleteConfirmation) {
-                Button(Localized.delete, role: .destructive) { bulkDelete() }
+            .alert(
+                settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFilesConfirmation,
+                isPresented: $showDeleteConfirmation
+            ) {
+                Button(settings.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { bulkDelete() }
                 Button(Localized.cancel, role: .cancel) { }
             } message: {
-                Text(Localized.deleteFilesConfirmationMessage(selectedTracks.count))
+                Text(
+                    settings.deleteFromLibraryOnly
+                        ? Localized.removeFilesFromLibraryConfirmationMessage(selectedTracks.count)
+                        : Localized.deleteFilesConfirmationMessage(selectedTracks.count)
+                )
             }
             .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
                 settings = DeleteSettings.load()

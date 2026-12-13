@@ -177,11 +177,108 @@ struct PlaylistItem: Codable, FetchableRecord, PersistableRecord {
     }
 }
 
-// MARK: - Graphic EQ Models
+// MARK: - Graphic EQ & Reverb Models
 
 enum EQPresetType: String, Codable {
     case imported = "imported"    // Imported GraphicEQ with variable bands
     case manual = "manual"        // Manual 16-band EQ
+}
+
+/// Acoustic space presets backed by `AVAudioUnitReverbPreset`.
+/// Stored in SQLite by stable `rawValue` rather than Apple's integer enum tags.
+enum ReverbPreset: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    enum Category: String, CaseIterable, Sendable {
+        case room
+        case chamber
+        case plate
+        case hall
+        case cathedral
+    }
+
+    case smallRoom
+    case mediumRoom
+    case largeRoom
+    case largeRoom2
+    case mediumChamber
+    case largeChamber
+    case plate
+    case mediumHall
+    case mediumHall2
+    case mediumHall3
+    case largeHall
+    case largeHall2
+    case cathedral
+
+    var id: String { rawValue }
+
+    static let defaultPreset: ReverbPreset = .mediumRoom
+    static let defaultWetDryMix: Double = 25.0
+    static let wetDryMixRange: ClosedRange<Double> = 0.0...100.0
+
+    /// Concise subset of distinct spaces suited for compact pickers or quick presets.
+    static let curatedPresets: [ReverbPreset] = [
+        .smallRoom,
+        .mediumRoom,
+        .largeRoom,
+        .mediumChamber,
+        .plate,
+        .mediumHall,
+        .largeHall,
+        .cathedral
+    ]
+
+    var category: Category {
+        switch self {
+        case .smallRoom, .mediumRoom, .largeRoom, .largeRoom2:
+            return .room
+        case .mediumChamber, .largeChamber:
+            return .chamber
+        case .plate:
+            return .plate
+        case .mediumHall, .mediumHall2, .mediumHall3, .largeHall, .largeHall2:
+            return .hall
+        case .cathedral:
+            return .cathedral
+        }
+    }
+
+    /// Fallback English display name for UI layers before localization is wired.
+    var displayName: String {
+        switch self {
+        case .smallRoom: return "Small Room"
+        case .mediumRoom: return "Medium Room"
+        case .largeRoom: return "Large Room"
+        case .largeRoom2: return "Large Room II"
+        case .mediumChamber: return "Medium Chamber"
+        case .largeChamber: return "Large Chamber"
+        case .plate: return "Plate"
+        case .mediumHall: return "Medium Hall"
+        case .mediumHall2: return "Medium Hall II"
+        case .mediumHall3: return "Medium Hall III"
+        case .largeHall: return "Large Hall"
+        case .largeHall2: return "Large Hall II"
+        case .cathedral: return "Cathedral"
+        }
+    }
+
+    /// Suggested `Localizable.strings` key for UI localization.
+    var localizationKey: String {
+        switch self {
+        case .smallRoom: return "reverb_preset_small_room"
+        case .mediumRoom: return "reverb_preset_medium_room"
+        case .largeRoom: return "reverb_preset_large_room"
+        case .largeRoom2: return "reverb_preset_large_room_2"
+        case .mediumChamber: return "reverb_preset_medium_chamber"
+        case .largeChamber: return "reverb_preset_large_chamber"
+        case .plate: return "reverb_preset_plate"
+        case .mediumHall: return "reverb_preset_medium_hall"
+        case .mediumHall2: return "reverb_preset_medium_hall_2"
+        case .mediumHall3: return "reverb_preset_medium_hall_3"
+        case .largeHall: return "reverb_preset_large_hall"
+        case .largeHall2: return "reverb_preset_large_hall_2"
+        case .cathedral: return "reverb_preset_cathedral"
+        }
+    }
 }
 
 struct EQPreset: Codable, FetchableRecord, PersistableRecord, Identifiable {
@@ -226,11 +323,25 @@ struct EQBand: Codable, FetchableRecord, PersistableRecord {
     }
 }
 
+struct EQProfileSnapshot: Codable, Equatable, Hashable, Sendable {
+    var eqEnabled: Bool
+    var presetId: Int64?
+    var globalGain: Double
+    var reverbEnabled: Bool
+    var reverbPreset: ReverbPreset
+    var reverbWetDryMix: Double
+}
+
 struct EQSettings: Codable, FetchableRecord, PersistableRecord {
     var id: Int64?
     var isEnabled: Bool
     var activePresetId: Int64?
     var globalGain: Double
+    var reverbEnabled: Bool
+    var reverbPreset: ReverbPreset
+    var reverbWetDryMix: Double
+    var autoSwitchByDevice: Bool
+    var fallbackProfileJSON: String?
     var updatedAt: Int64
 
     static let databaseTableName = "eq_settings"
@@ -242,7 +353,300 @@ struct EQSettings: Codable, FetchableRecord, PersistableRecord {
         case isEnabled = "is_enabled"
         case activePresetId = "active_preset_id"
         case globalGain = "global_gain"
+        case reverbEnabled = "reverb_enabled"
+        case reverbPreset = "reverb_preset"
+        case reverbWetDryMix = "reverb_wet_dry_mix"
+        case autoSwitchByDevice = "auto_switch_by_device"
+        case fallbackProfileJSON = "fallback_profile_json"
         case updatedAt = "updated_at"
+    }
+
+    init(
+        id: Int64? = nil,
+        isEnabled: Bool,
+        activePresetId: Int64?,
+        globalGain: Double,
+        reverbEnabled: Bool = false,
+        reverbPreset: ReverbPreset = .defaultPreset,
+        reverbWetDryMix: Double = ReverbPreset.defaultWetDryMix,
+        autoSwitchByDevice: Bool = false,
+        fallbackProfileJSON: String? = nil,
+        updatedAt: Int64
+    ) {
+        self.id = id
+        self.isEnabled = isEnabled
+        self.activePresetId = activePresetId
+        self.globalGain = globalGain
+        self.reverbEnabled = reverbEnabled
+        self.reverbPreset = reverbPreset
+        self.reverbWetDryMix = min(max(reverbWetDryMix, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
+        self.autoSwitchByDevice = autoSwitchByDevice
+        self.fallbackProfileJSON = fallbackProfileJSON
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(Int64.self, forKey: .id)
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        activePresetId = try container.decodeIfPresent(Int64.self, forKey: .activePresetId)
+        globalGain = try container.decodeIfPresent(Double.self, forKey: .globalGain) ?? 0.0
+        reverbEnabled = try container.decodeIfPresent(Bool.self, forKey: .reverbEnabled) ?? false
+        if let rawPreset = try container.decodeIfPresent(String.self, forKey: .reverbPreset),
+           let parsedPreset = ReverbPreset(rawValue: rawPreset) {
+            reverbPreset = parsedPreset
+        } else {
+            reverbPreset = .defaultPreset
+        }
+        let rawMix = try container.decodeIfPresent(Double.self, forKey: .reverbWetDryMix) ?? ReverbPreset.defaultWetDryMix
+        reverbWetDryMix = min(max(rawMix, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
+        autoSwitchByDevice = try container.decodeIfPresent(Bool.self, forKey: .autoSwitchByDevice) ?? false
+        fallbackProfileJSON = try container.decodeIfPresent(String.self, forKey: .fallbackProfileJSON)
+        updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? Int64(Date().timeIntervalSince1970)
+    }
+
+    var fallbackProfile: EQProfileSnapshot? {
+        get {
+            guard let fallbackProfileJSON, let data = fallbackProfileJSON.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(EQProfileSnapshot.self, from: data)
+        }
+        set {
+            guard let newValue,
+                  let data = try? JSONEncoder().encode(newValue),
+                  let json = String(data: data, encoding: .utf8) else {
+                fallbackProfileJSON = nil
+                return
+            }
+            fallbackProfileJSON = json
+        }
+    }
+}
+
+// MARK: - Per-Device Auto-Switching EQ Models
+
+/// Platform-independent classification of audio output routes used for per-device EQ matching.
+enum AudioOutputPortKind: String, Codable, CaseIterable, Identifiable, Hashable, Sendable {
+    case builtInSpeaker = "built_in_speaker"
+    case builtInReceiver = "built_in_receiver"
+    case headphones = "headphones"
+    case bluetoothA2DP = "bluetooth_a2dp"
+    case bluetoothLE = "bluetooth_le"
+    case bluetoothHFP = "bluetooth_hfp"
+    case usbAudio = "usb_audio"
+    case carAudio = "car_audio"
+    case airPlay = "airplay"
+    case lineOut = "line_out"
+    case hdmi = "hdmi"
+    case other = "other"
+
+    var id: String { rawValue }
+
+    /// Standard output categories seeded into the device list so users can configure
+    /// rules before any external hardware is connected.
+    static let standardSelectableKinds: [AudioOutputPortKind] = [
+        .builtInSpeaker,
+        .headphones,
+        .bluetoothA2DP,
+        .usbAudio,
+        .carAudio,
+        .airPlay,
+        .lineOut,
+        .hdmi
+    ]
+
+    var isBuiltIn: Bool {
+        self == .builtInSpeaker || self == .builtInReceiver
+    }
+
+    var displayName: String {
+        switch self {
+        case .builtInSpeaker: return "Built-in Speaker"
+        case .builtInReceiver: return "Earpiece"
+        case .headphones: return "Wired Headphones"
+        case .bluetoothA2DP: return "Bluetooth Audio"
+        case .bluetoothLE: return "Bluetooth LE Audio"
+        case .bluetoothHFP: return "Bluetooth Hands-Free"
+        case .usbAudio: return "USB Audio / DAC"
+        case .carAudio: return "CarPlay / Car Audio"
+        case .airPlay: return "AirPlay"
+        case .lineOut: return "Line Out"
+        case .hdmi: return "HDMI"
+        case .other: return "Other Audio Device"
+        }
+    }
+
+    var sfSymbolName: String {
+        switch self {
+        case .builtInSpeaker: return "iphone"
+        case .builtInReceiver: return "ear"
+        case .headphones: return "headphones"
+        case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP: return "airpodspro"
+        case .usbAudio: return "cable.connector"
+        case .carAudio: return "car.fill"
+        case .airPlay: return "airplayaudio"
+        case .lineOut: return "hifispeaker.fill"
+        case .hdmi: return "tv.fill"
+        case .other: return "speaker.wave.2.fill"
+        }
+    }
+}
+
+/// Whether a device entry matches one named/UID device or any device of a given output port kind.
+enum DeviceMatchScope: String, Codable, Hashable, Sendable {
+    case specificDevice = "specific_device"
+    case portType = "port_type"
+}
+
+/// Live audio output currently reported by `AVAudioSession`.
+struct ConnectedAudioOutput: Equatable, Hashable, Sendable {
+    let uid: String
+    let name: String
+    let portKind: AudioOutputPortKind
+    let rawPortType: String
+}
+
+/// A remembered, pre-seeded, or manually added audio output device that can be selected
+/// for per-device EQ rules even while disconnected.
+struct EQAudioDevice: Codable, FetchableRecord, PersistableRecord, Identifiable, Hashable, Sendable {
+    var id: Int64?
+    var deviceKey: String
+    var name: String
+    var portKind: AudioOutputPortKind
+    var matchScope: DeviceMatchScope
+    var portUID: String?
+    var isCustom: Bool
+    var lastConnectedAt: Int64?
+    var createdAt: Int64
+    var updatedAt: Int64
+
+    static let databaseTableName = "eq_audio_device"
+
+    nonisolated(unsafe) static let profile = hasOne(EQDeviceProfile.self, key: "deviceId")
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case deviceKey = "device_key"
+        case name
+        case portKind = "port_kind"
+        case matchScope = "match_scope"
+        case portUID = "port_uid"
+        case isCustom = "is_custom"
+        case lastConnectedAt = "last_connected_at"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    static func normalizedName(_ raw: String) -> String {
+        raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+    }
+
+    static func makeDeviceKey(
+        matchScope: DeviceMatchScope,
+        portKind: AudioOutputPortKind,
+        name: String
+    ) -> String {
+        switch matchScope {
+        case .portType:
+            return "port:\(portKind.rawValue)"
+        case .specificDevice:
+            return "device:\(portKind.rawValue):\(normalizedName(name))"
+        }
+    }
+}
+
+/// Saved EQ & Reverb profile automatically applied when its associated `EQAudioDevice` connects.
+struct EQDeviceProfile: Codable, FetchableRecord, PersistableRecord, Identifiable, Hashable, Sendable {
+    var id: Int64?
+    var deviceId: Int64
+    var isEnabled: Bool
+    var eqEnabled: Bool
+    var presetId: Int64?
+    var globalGain: Double
+    var reverbEnabled: Bool
+    var reverbPreset: ReverbPreset
+    var reverbWetDryMix: Double
+    var createdAt: Int64
+    var updatedAt: Int64
+
+    static let databaseTableName = "eq_device_profile"
+
+    nonisolated(unsafe) static let device = belongsTo(EQAudioDevice.self, key: "deviceId")
+    nonisolated(unsafe) static let preset = belongsTo(EQPreset.self, key: "presetId")
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case deviceId = "device_id"
+        case isEnabled = "is_enabled"
+        case eqEnabled = "eq_enabled"
+        case presetId = "preset_id"
+        case globalGain = "global_gain"
+        case reverbEnabled = "reverb_enabled"
+        case reverbPreset = "reverb_preset"
+        case reverbWetDryMix = "reverb_wet_dry_mix"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    init(
+        id: Int64? = nil,
+        deviceId: Int64,
+        isEnabled: Bool = true,
+        eqEnabled: Bool = true,
+        presetId: Int64? = nil,
+        globalGain: Double = 0.0,
+        reverbEnabled: Bool = false,
+        reverbPreset: ReverbPreset = .defaultPreset,
+        reverbWetDryMix: Double = ReverbPreset.defaultWetDryMix,
+        createdAt: Int64,
+        updatedAt: Int64
+    ) {
+        self.id = id
+        self.deviceId = deviceId
+        self.isEnabled = isEnabled
+        self.eqEnabled = eqEnabled
+        self.presetId = presetId
+        self.globalGain = globalGain
+        self.reverbEnabled = reverbEnabled
+        self.reverbPreset = reverbPreset
+        self.reverbWetDryMix = min(max(reverbWetDryMix, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(Int64.self, forKey: .id)
+        deviceId = try container.decode(Int64.self, forKey: .deviceId)
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        eqEnabled = try container.decodeIfPresent(Bool.self, forKey: .eqEnabled) ?? true
+        presetId = try container.decodeIfPresent(Int64.self, forKey: .presetId)
+        globalGain = try container.decodeIfPresent(Double.self, forKey: .globalGain) ?? 0.0
+        reverbEnabled = try container.decodeIfPresent(Bool.self, forKey: .reverbEnabled) ?? false
+        if let rawPreset = try container.decodeIfPresent(String.self, forKey: .reverbPreset),
+           let parsedPreset = ReverbPreset(rawValue: rawPreset) {
+            reverbPreset = parsedPreset
+        } else {
+            reverbPreset = .defaultPreset
+        }
+        let rawMix = try container.decodeIfPresent(Double.self, forKey: .reverbWetDryMix) ?? ReverbPreset.defaultWetDryMix
+        reverbWetDryMix = min(max(rawMix, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
+        createdAt = try container.decodeIfPresent(Int64.self, forKey: .createdAt) ?? Int64(Date().timeIntervalSince1970)
+        updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? Int64(Date().timeIntervalSince1970)
+    }
+
+    var snapshot: EQProfileSnapshot {
+        EQProfileSnapshot(
+            eqEnabled: eqEnabled,
+            presetId: presetId,
+            globalGain: globalGain,
+            reverbEnabled: reverbEnabled,
+            reverbPreset: reverbPreset,
+            reverbWetDryMix: reverbWetDryMix
+        )
     }
 }
 

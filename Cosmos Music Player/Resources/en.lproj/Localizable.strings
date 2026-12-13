@@ -439,6 +439,10 @@
 "queue_full_list_from_search_description" = "When you play a song found by searching, queue the whole list it came from instead of only the matches.";
 "split_artists_on_comma" = "Split Artists On Commas";
 "split_artists_on_comma_description" = "Treat “A, B” in an artist tag as two artists. Off by default, because commas also appear inside real names like “Earth, Wind & Fire”.";
+"fetch_artist_info" = "Download Artist Information";
+"fetch_artist_info_description" = "Automatically fetch artist photos and biographies from online sources. When off, your own album artwork is used instead.";
+"show_mixes" = "Mixes";
+"show_mixes_description" = "Automatically create Made for You, Rediscover, Song Mix and Playlist Mix from your library and listening history.";
 
 /* Additional interface localization */
 "playlist_cover" = "Playlist Cover";
@@ -884,10 +888,72 @@
 "playlist_import_unreadable" = "The file couldn’t be read.";
 "playlist_import_empty" = "This playlist doesn’t list any songs.";
 "playlist_importing" = "Importing playlist…";
-"library_add_row_subtitle" = "Songs, a folder or an M3U playlist";
+"library_add_row_subtitle" = "Files, folders, or playlists";
 "settings_playback" = "Playback";
 "settings_siri_history" = "Siri & History";
 "settings_appearance_detail" = "Theme, colour, backgrounds";
 "settings_playback_detail" = "Equaliser, volume, DSD, player buttons";
-"settings_library_detail" = "Folders, scanning, what’s shown";
+"settings_library_detail" = "Folders, scanning, mixes, what’s shown";
 "settings_siri_history_detail" = "Voice control, listening history";
+
+"lyrics_source_format" = "Source: %@";
+"lyrics_sources" = "Lyrics Sources";
+"lyrics_sources_priority" = "Online Sources";
+"lyrics_sources_footer" = "Embedded lyrics and .lrc files beside your songs are always used first. Online sources are tried in this order, preferring synced lyrics over plain text.";
+"lyrics_sources_reset_order" = "Reset Default Order";
+"lyrics_clear_cache" = "Clear Cached Lyrics";
+"lyrics_clear_cache_confirm" = "Clear Cache";
+"lyrics_clear_cache_message" = "Saved lyrics will be removed and fetched again the next time you view them.";
+"lyrics_clear_cache_footer" = "Clear cached lyrics if you want already-saved songs to fetch from your updated source order.";
+"lyrics_source_desc_lrclib" = "Open community database with synced and plain lyrics";
+"lyrics_source_desc_lyricsplus" = "Word- and line-synced lyrics from multiple catalogs";
+"lyrics_source_desc_lrcred" = "Word-synced Enhanced LRC catalog";
+"lyrics_source_desc_unison" = "Crowdsourced timed lyrics by Better Lyrics";
+"lyrics_source_desc_netease" = "Broad international and Asian catalog";
+"lyrics_source_desc_qqmusic" = "Broad international and Asian catalog";
+"lyrics_source_desc_kugou" = "Synced lyrics fallback catalog";
+"playback_speed" = "Playback Speed";
+"show_playback_speed_button" = "Show Playback Speed Button";
+"playback_speed_normal" = "Normal";
+"playback_speed_reset" = "Reset";
+"playback_speed_slower" = "Slower";
+"playback_speed_faster" = "Faster";
+"playback_speed_spoken_format" = "%@ times";
+"playback_speed_unavailable" = "This track always plays at normal speed: DSD sent to a DAC (DoP) and surround audio can't change speed.";
+
+
+/* Storage & Cache */
+"storage_and_cache" = "Storage & Cache";
+"settings_storage_detail" = "Cached artwork, artist info, lyrics";
+"total_cached_data" = "Total Cached Data";
+"cache_categories" = "Cached Assets";
+"cache_artwork" = "Album Artwork";
+"cache_artwork_desc" = "Extracted covers re-read from your songs on demand";
+"cache_artist_photos" = "Artist Photos";
+"cache_artist_photos_desc" = "Downloaded artist avatars";
+"cache_artist_metadata" = "Artist Info & Biographies";
+"cache_artist_metadata_desc" = "Cached online artist profiles";
+"cache_lyrics" = "Lyrics";
+"cache_lyrics_desc" = "Saved lyrics and custom timing offsets";
+"cache_network_temp" = "Network & Temporary Files";
+"cache_network_temp_desc" = "HTTP cache and temporary exports";
+"clear_all_caches" = "Clear All Caches";
+"clear_all_caches_message" = "This removes cached artwork, artist photos, artist metadata, lyrics, and temporary files. Your music files, playlists, liked songs, and settings will not be affected.";
+"cache_safety_footer" = "Clearing caches frees up storage without touching your audio files, playlists, liked songs, custom covers, or settings.";
+
+/* Remove from Library */
+"remove" = "Remove";
+"remove_from_library" = "Remove from Library";
+"remove_from_library_confirmation" = "Remove '%@' from your library? The audio file will remain on disk.";
+"remove_files_from_library_confirmation_message" = "Remove %d song(s) from your library? The audio files will remain on disk.";
+
+/* Cosmos Air */
+"interface_style" = "Interface Style";
+"style_expressive" = "Expressive";
+"style_clean" = "Clean";
+"player_bg_halo" = "Halo";
+"air_pinned" = "Pinned";
+"air_collections" = "Collections";
+"queue_position" = "%d of %d";
+"expand_panel" = "Expand";
+"collapse_panel" = "Collapse";

@@ -27,12 +27,15 @@ extension View {
 struct LibraryView: View {
     let tracks: [Track]
     @Binding var showSettings: Bool
+    @Binding var showEqualizer: Bool
     let onRefresh: () async -> (before: Int, after: Int)
     let onManualSync: (() async -> (before: Int, after: Int))?
     @EnvironmentObject private var appCoordinator: AppCoordinator
     @StateObject private var libraryIndexer = LibraryIndexer.shared
     @ObservedObject private var theme = ThemeStore.shared
     @ObservedObject private var router = AppRouter.shared
+    @ObservedObject private var mixes = MixStore.shared
+    @ObservedObject private var history = ListeningHistory.shared
     @State private var settings = DeleteSettings.load()
     @State private var isRefreshing = false
     @State private var showSyncToast = false
@@ -46,19 +49,23 @@ struct LibraryView: View {
     @State private var folderOutcome: LinkedFolderImporter.Outcome?
     @State private var filter: LibraryFilter = .all
     @AppStorage("cosmos.library.gridLayout.v2") private var usesGridOnPhone = false
-    /// iPad and the open Duo start with covers, several to a row: the user
-    /// found the one-column list too small there. Remembered apart from the
-    /// phone's choice, which stays a list by default.
-    @AppStorage("cosmos.library.gridLayout.wide") private var usesGridWide = true
+    /// Keep a separate layout preference for the larger displays.
+    @AppStorage("cosmos.library.gridLayout.wide") private var usesGridWide = false
+    @AppStorage(CosmosInterfaceStyle.storageKey) private var interfaceStyle: CosmosInterfaceStyle = .expressive
     @State private var gridWidth: CGFloat = 0
     /// Before release-year sorting there was only this switch; it still
     /// decides the order until the listener picks one in the new menu.
     @AppStorage("cosmos.library.sortAlphabetical") private var sortsAlphabetically = false
     @AppStorage("cosmos.library.sort") private var sortRaw = ""
+    @Environment(\.isFoldableDisplay) private var isFoldable
+    @State private var folderCount = 0
     @State private var likedCount = 0
     @State private var playlistItems: [PlaylistEntry] = []
     @State private var albumItems: [AlbumEntry] = []
     @State private var artistItems: [ArtistEntry] = []
+    @State private var playlistToRename: Playlist?
+    @State private var playlistToDelete: Playlist?
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     enum LibraryFilter: Hashable {
@@ -166,76 +173,78 @@ struct LibraryView: View {
     }
 
     private func importMusicFiles(_ urls: [URL]) {
+        let indexer = libraryIndexer
         Task {
-            var addedCount = 0
-            var skippedCount = 0
+            // Run bookmark creation and file parsing off the main actor so
+            // picking dozens/hundreds of files from iCloud Drive or another
+            // cloud provider never stalls the UI / triggers a watchdog kill.
+            let (addedCount, skippedCount) = await Task.detached(priority: .userInitiated) {
+                var added = 0
+                var skipped = 0
 
-            for url in urls {
-                // Reject network URLs
-                if let scheme = url.scheme?.lowercased(), ["http", "https", "ftp", "sftp"].contains(scheme) {
-                    print("❌ Rejected network URL: \(url.absoluteString)")
-                    continue
-                }
+                await DatabaseManager.shared.waitForExternalBookmarkMigration()
 
-                // Start accessing security-scoped resource
-                guard url.startAccessingSecurityScopedResource() else {
-                    print("Failed to access security scoped resource for: \(url.lastPathComponent)")
-                    continue
-                }
+                for url in urls {
+                    // Reject network URLs
+                    if let scheme = url.scheme?.lowercased(), ["http", "https", "ftp", "sftp"].contains(scheme) {
+                        print("❌ Rejected network URL: \(url.absoluteString)")
+                        continue
+                    }
 
-                defer {
-                    url.stopAccessingSecurityScopedResource()
-                }
+                    // Start accessing security-scoped resource
+                    guard url.startAccessingSecurityScopedResource() else {
+                        print("Failed to access security scoped resource for: \(url.lastPathComponent)")
+                        continue
+                    }
 
-                do {
-                    // Create bookmark data for persistent access
-                    let bookmarkData = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+                    defer {
+                        url.stopAccessingSecurityScopedResource()
+                    }
 
-                    // Store bookmark data for this file
-                    await storeBookmarkData(bookmarkData, for: url)
+                    do {
+                        let bookmarkData = try url.bookmarkData(
+                            options: .minimalBookmark,
+                            includingResourceValuesForKeys: nil,
+                            relativeTo: nil
+                        )
+                        let stableId = try indexer.generateStableId(for: url)
+                        try await ExternalBookmarkStore.shared.store(bookmarkData, for: stableId)
+                    } catch {
+                        print("Failed to create/store bookmark for \(url.lastPathComponent): \(error)")
+                    }
 
-                    // Process the file directly from its original location
-                    let imported = await libraryIndexer.processExternalFile(url, allowExcludedReimport: true)
+                    // Defer orphan cleanup & UI refresh until the whole batch completes.
+                    let imported = await indexer.processExternalFile(
+                        url,
+                        allowExcludedReimport: true,
+                        notifyImmediately: false
+                    )
                     if imported {
-                        addedCount += 1
-                        print("✅ Imported and bookmarked file from original location: \(url.lastPathComponent)")
+                        added += 1
                     } else {
-                        skippedCount += 1
-                        print("⏭️ Skipped import (already exists/excluded/error): \(url.lastPathComponent)")
-                    }
-
-                } catch {
-                    print("Failed to create bookmark for \(url.lastPathComponent): \(error)")
-
-                    // Still try to process the file even if bookmark creation fails
-                    let imported = await libraryIndexer.processExternalFile(url, allowExcludedReimport: true)
-                    if imported {
-                        addedCount += 1
-                        print("✅ Imported file from original location (no bookmark): \(url.lastPathComponent)")
-                    } else {
-                        skippedCount += 1
-                        print("⏭️ Skipped import (already exists/excluded/error): \(url.lastPathComponent)")
+                        skipped += 1
                     }
                 }
-            }
 
-            // Show feedback
-            await MainActor.run {
-                if addedCount > 0 || skippedCount > 0 {
-                    syncToastIcon = "plus.circle.fill"
-                    syncToastColor = .green
-                    if skippedCount == 0 {
-                        syncToastMessage = Localized.importedSongCount(addedCount)
-                    } else if addedCount == 0 {
-                        syncToastIcon = "info.circle.fill"
-                        syncToastColor = .blue
-                        syncToastMessage = Localized.songsAlreadyInLibrary(skippedCount)
-                    } else {
-                        syncToastMessage = Localized.importSummary(imported: addedCount, skipped: skippedCount)
-                    }
+                try? DatabaseManager.shared.cleanupOrphanedLibraryEntries()
+                return (added, skipped)
+            }.value
 
-                    presentToast()
+            if addedCount > 0 || skippedCount > 0 {
+                NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+                syncToastIcon = "plus.circle.fill"
+                syncToastColor = .green
+                if skippedCount == 0 {
+                    syncToastMessage = Localized.importedSongCount(addedCount)
+                } else if addedCount == 0 {
+                    syncToastIcon = "info.circle.fill"
+                    syncToastColor = .blue
+                    syncToastMessage = Localized.songsAlreadyInLibrary(skippedCount)
+                } else {
+                    syncToastMessage = Localized.importSummary(imported: addedCount, skipped: skippedCount)
                 }
+
+                presentToast()
             }
 
             // Trigger library refresh to update UI
@@ -258,18 +267,6 @@ struct LibraryView: View {
             } else {
                 folderOutcome = outcome
             }
-        }
-    }
-
-    private func storeBookmarkData(_ bookmarkData: Data, for url: URL) async {
-        do {
-            await DatabaseManager.shared.waitForExternalBookmarkMigration()
-            let stableId = try libraryIndexer.generateStableId(for: url)
-            try await ExternalBookmarkStore.shared.store(bookmarkData, for: stableId)
-
-            print("Stored bookmark for external file: \(url.lastPathComponent) with stableId: \(stableId)")
-        } catch {
-            print("Failed to store bookmark data: \(error)")
         }
     }
 
@@ -329,6 +326,12 @@ struct LibraryView: View {
                 }
 
                 Button {
+                    showEqualizer = true
+                } label: {
+                    Label(Localized.equalizer, systemImage: "slider.horizontal.3")
+                }
+
+                Button {
                     showSettings = true
                 } label: {
                     Label(Localized.settings, systemImage: "gearshape")
@@ -381,11 +384,23 @@ struct LibraryView: View {
             }
         }
         .linkedFolderAlert($folderOutcome)
-        .onChange(of: router.importRequest) { _, _ in
-            showMusicPicker = true
+        .playlistManagementAlerts(
+            playlistToRename: $playlistToRename,
+            playlistToDelete: $playlistToDelete
+        )
+        .onChange(of: router.importRequest, initial: true) { _, request in
+            guard let request else { return }
+            router.importRequest = nil
+            switch request {
+            case .folder: showFolderPicker = true
+            case .files: showMusicPicker = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
             settings = DeleteSettings.load()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FavoritesChanged"))) { _ in
+            likedCount = (try? appCoordinator.getFavorites().count) ?? 0
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LibraryNeedsRefresh"))) { _ in
             loadLibrary()
@@ -496,9 +511,7 @@ struct LibraryView: View {
         /// small icons there, and people did not find M3U import or
         /// folder linking behind it.
         case add
-        case songs
         case liked
-        case folders
         case playlist(PlaylistEntry)
         case album(AlbumEntry)
         case artist(ArtistEntry)
@@ -506,9 +519,7 @@ struct LibraryView: View {
         var id: String {
             switch self {
             case .add: return "add"
-            case .songs: return "songs"
             case .liked: return "liked"
-            case .folders: return "folders"
             case .playlist(let item): return "p\(item.id)"
             case .album(let item): return "a\(item.id)"
             case .artist(let item): return "r\(item.id)"
@@ -516,28 +527,19 @@ struct LibraryView: View {
         }
     }
 
-    /// What the current filter shows: everything you collected - Liked Songs
-    /// pinned first, then playlists and albums - or one kind on its own.
+    /// All has its own collection index. Other filters share the list and grid.
     private var entries: [Entry] {
-        let playlists = playlistItems.map(Entry.playlist)
-        let albums = albumItems.map(Entry.album)
-        let artists = artistItems.map(Entry.artist)
-        // On the phone, first in "All" and "Playlists" - where new music and
-        // imported playlists land.
-        let add: [Entry] = !isRegular && (filter == .all || filter == .playlists) ? [.add] : []
-        return add + filteredEntries(playlists: playlists, albums: albums, artists: artists)
-    }
-
-    private func filteredEntries(playlists: [Entry], albums: [Entry], artists: [Entry]) -> [Entry] {
         switch filter {
         case .all:
-            return (isVisible(.allSongs) ? [.songs] : []) + (isVisible(.likedSongs) ? [.liked] : []) + [.folders] + playlists + albums
+            return []
         case .playlists:
-            return (isVisible(.likedSongs) ? [.liked] : []) + playlists
+            var result: [Entry] = isRegular ? [] : [.add]
+            if isVisible(.likedSongs) { result.append(.liked) }
+            return result + playlistItems.map(Entry.playlist)
         case .albums:
-            return albums
+            return albumItems.map(Entry.album)
         case .artists:
-            return artists
+            return artistItems.map(Entry.artist)
         }
     }
 
@@ -554,7 +556,19 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var collection: some View {
-        if usesGrid {
+        if filter == .all {
+            if isRegular && isFoldable {
+                HStack(alignment: .top, spacing: 24) {
+                    indexSections.frame(maxWidth: .infinity)
+                    recentSection.frame(maxWidth: .infinity)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    indexSections
+                    recentSection
+                }
+            }
+        } else if usesGrid {
             let isLarge = usesLargeGridTiles
             TileGrid(minimum: isLarge ? 180 : 100, maximum: isLarge ? 260 : 240, spacing: isLarge ? Design.Spacing.l : Design.Spacing.m, rowSpacing: isLarge ? Design.Spacing.xl : Design.Spacing.l) {
                 ForEach(entries) { entry in
@@ -571,6 +585,117 @@ struct LibraryView: View {
                 }
             }
         }
+    }
+
+    private var cards: Bool { isRegular && !isFoldable }
+
+    private var indexSections: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionTitle(Localized.pinned)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: cards ? 3 : 1), spacing: 2) {
+                if isVisible(.likedSongs) { indexLink(.liked, count: likedCount) }
+                if isVisible(.albums) { indexLink(.albums, count: albumItems.count) }
+                if isVisible(.playlists) { indexLink(.playlists, count: playlistItems.count) }
+            }
+            Divider()
+            if cards { SectionTitle(Localized.collections) }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: cards ? 4 : 1), spacing: 2) {
+                if isVisible(.artists) { indexLink(.artists, count: artistItems.count) }
+                if isVisible(.allSongs) { indexLink(.songs, count: tracks.count) }
+                indexLink(.folders, count: folderCount)
+                Menu { addMenuItems } label: { CollectionLabel(item: .add, card: cards) }
+            }
+        }
+        .task(id: tracks.count) {
+            let cloud = await Task.detached { StateManager.shared.getMusicFolderURL() }.value
+            folderCount = FolderBrowser.sources(iCloudFolder: cloud).count
+        }
+    }
+
+    private func indexLink(_ item: AirCollection, count: Int) -> some View {
+        NavigationLink(value: item.route) {
+            CollectionLabel(item: item, count: count, card: cards)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .contextMenu {
+            if item == .liked && count > 0 {
+                Button(Localized.play, systemImage: "play.fill") { QuickPlay.liked(from: tracks) }
+            }
+        }
+    }
+
+    private var recentSection: some View {
+        let foldMomentsIntoMadeForYou = mixesEnabled && !mixes.moments.isEmpty && mixes.moments.allSatisfy { $0.id == "recent" }
+        let madeForYouItems = foldMomentsIntoMadeForYou ? (mixes.madeForYou + mixes.moments) : mixes.madeForYou
+        let hasMadeForYou = mixesEnabled && !madeForYouItems.isEmpty
+        let hasMoments = mixesEnabled && !mixes.moments.isEmpty && !foldMomentsIntoMadeForYou
+        let rediscoverAlbums = libraryRediscoverAlbums
+        return VStack(alignment: .leading, spacing: 18) {
+            if hasMadeForYou {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionTitle(Localized.madeForYou)
+                    let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: cards ? 2 : 1)
+                    LazyVGrid(columns: columns, spacing: 10) {
+                        ForEach(madeForYouItems.prefix(4)) { mix in
+                            MixRibbonCard(mix: mix)
+                        }
+                    }
+                }
+            }
+            if hasMoments {
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionTitle(Localized.rediscover)
+                    let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: cards ? 2 : 1)
+                    LazyVGrid(columns: columns, spacing: 10) {
+                        ForEach(mixes.moments.prefix(4)) { mix in
+                            MixRibbonCard(mix: mix)
+                        }
+                    }
+                }
+            } else if !hasMadeForYou && !rediscoverAlbums.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionTitle(title: Localized.rediscover) {
+                        Button {
+                            if isRegular { usesGridWide.toggle() } else { usesGridOnPhone.toggle() }
+                        } label: {
+                            Image(systemName: usesGrid ? "list.bullet" : "square.grid.2x2")
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(usesGrid ? Localized.listView : Localized.gridView)
+                    }
+                    let columns = usesGrid ? [GridItem(.adaptive(minimum: cards ? 164 : 142), spacing: 12)] :
+                        Array(repeating: GridItem(.flexible(), spacing: 22), count: cards ? 2 : 1)
+                    LazyVGrid(columns: columns, spacing: 12) {
+                        ForEach(rediscoverAlbums) { item in
+                            RecentAlbumCell(album: item.album, track: item.artworkTrack, artist: item.artistName, grid: usesGrid)
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: tracks.count) {
+            if mixesEnabled && mixes.madeForYou.isEmpty && !tracks.isEmpty {
+                mixes.rebuild(tracks: tracks)
+            }
+        }
+    }
+
+    /// A calm daily handful of unplayed albums to rediscover when mixes are off
+    /// or not yet ready, preferring real multi-track albums over loose singles.
+    private var libraryRediscoverAlbums: [AlbumEntry] {
+        guard !albumItems.isEmpty else { return [] }
+        let byId = Dictionary(tracks.map { ($0.stableId, $0) }, uniquingKeysWith: { first, _ in first })
+        let recentAlbumIds = Set(history.recentTrackIds.compactMap { byId[$0]?.albumId })
+        var trackCounts: [Int64: Int] = [:]
+        for track in tracks {
+            if let id = track.albumId { trackCounts[id, default: 0] += 1 }
+        }
+        let unplayed = albumItems.filter { !recentAlbumIds.contains($0.id) }
+        let multiTrack = unplayed.filter { (trackCounts[$0.id] ?? 0) >= 2 }
+        let pool = multiTrack.isEmpty ? (unplayed.isEmpty ? albumItems : unplayed) : multiTrack
+        var generator = SeededGenerator(seed: UInt64(Date().timeIntervalSince1970 / 86_400) ^ 0x51A7)
+        return Array(pool.shuffled(using: &generator).prefix(6))
     }
 
     private var isRegular: Bool { horizontalSizeClass == .regular }
@@ -593,23 +718,15 @@ struct LibraryView: View {
                 addMenuItems
             } label: {
                 VStack(alignment: .leading, spacing: Design.Spacing.xs + 2) {
-                    AddMusicCover()
+                    filteredCover(.add)
                     tileText(Localized.addMusic, subtitle: Localized.libraryAddRowSubtitle)
-                }
-            }
-            .buttonStyle(PressableButtonStyle())
-        case .songs:
-            NavigationLink(value: LibraryRoute.allSongs) {
-                VStack(alignment: .leading, spacing: Design.Spacing.xs + 2) {
-                    SongsCover()
-                    tileText(Localized.songs, subtitle: Localized.songsCountOnly(tracks.count), pinned: true)
                 }
             }
             .buttonStyle(PressableButtonStyle())
         case .liked:
             NavigationLink(value: LibraryRoute.likedSongs) {
                 VStack(alignment: .leading, spacing: Design.Spacing.xs + 2) {
-                    LikedSongsCover()
+                    filteredCover(.liked)
                         .overlay(alignment: .bottomTrailing) {
                             if isRegular {
                                 TilePlayButton { QuickPlay.liked(from: tracks) }
@@ -617,14 +734,6 @@ struct LibraryView: View {
                             }
                         }
                     tileText(Localized.likedSongs, subtitle: Localized.songsCountOnly(likedCount), pinned: true)
-                }
-            }
-            .buttonStyle(PressableButtonStyle())
-        case .folders:
-            NavigationLink(value: LibraryRoute.folders) {
-                VStack(alignment: .leading, spacing: Design.Spacing.xs + 2) {
-                    FoldersCover()
-                    tileText(Localized.folders, subtitle: foldersSubtitle, pinned: true)
                 }
             }
             .buttonStyle(PressableButtonStyle())
@@ -642,6 +751,15 @@ struct LibraryView: View {
                 }
             }
             .buttonStyle(PressableButtonStyle())
+            .contextMenu {
+                PlaylistContextMenuItems(
+                    playlist: item.playlist,
+                    hasSongs: !item.tracks.isEmpty,
+                    mixesEnabled: mixesEnabled,
+                    onEdit: { playlistToRename = item.playlist },
+                    onDelete: { playlistToDelete = item.playlist }
+                )
+            }
         case .album(let item):
             NavigationLink(value: LibraryRoute.album(id: item.id)) {
                 AlbumTileView(album: item.album, artworkTrack: item.artworkTrack, subtitle: item.artistName, onPlay: isRegular ? { QuickPlay.album(item.id) } : nil)
@@ -674,28 +792,14 @@ struct LibraryView: View {
                 addMenuItems
             } label: {
                 CollectionRow(title: Localized.addMusic, subtitle: Localized.libraryAddRowSubtitle) {
-                    AddMusicCover(cornerRadius: 6)
-                }
-            }
-            .buttonStyle(PressableButtonStyle())
-        case .songs:
-            NavigationLink(value: LibraryRoute.allSongs) {
-                CollectionRow(title: Localized.songs, subtitle: Localized.songsCountOnly(tracks.count), pinned: true) {
-                    SongsCover(cornerRadius: 6)
+                    AirCollection.add.icon(style: interfaceStyle, size: 44)
                 }
             }
             .buttonStyle(PressableButtonStyle())
         case .liked:
             NavigationLink(value: LibraryRoute.likedSongs) {
                 CollectionRow(title: Localized.likedSongs, subtitle: "\(Localized.playlist) · \(Localized.songsCountOnly(likedCount))", pinned: true) {
-                    LikedSongsCover(cornerRadius: 6)
-                }
-            }
-            .buttonStyle(PressableButtonStyle())
-        case .folders:
-            NavigationLink(value: LibraryRoute.folders) {
-                CollectionRow(title: Localized.folders, subtitle: foldersSubtitle, pinned: true) {
-                    FoldersCover(cornerRadius: 6)
+                    AirCollection.liked.icon(style: interfaceStyle, size: 44)
                 }
             }
             .buttonStyle(PressableButtonStyle())
@@ -706,6 +810,15 @@ struct LibraryView: View {
                 }
             }
             .buttonStyle(PressableButtonStyle())
+            .contextMenu {
+                PlaylistContextMenuItems(
+                    playlist: item.playlist,
+                    hasSongs: !item.tracks.isEmpty,
+                    mixesEnabled: mixesEnabled,
+                    onEdit: { playlistToRename = item.playlist },
+                    onDelete: { playlistToDelete = item.playlist }
+                )
+            }
         case .album(let item):
             NavigationLink(value: LibraryRoute.album(id: item.id)) {
                 CollectionRow(title: item.album.title, subtitle: [Localized.album, item.artistName].compactMap { $0 }.joined(separator: " · ")) {
@@ -723,9 +836,16 @@ struct LibraryView: View {
         }
     }
 
-    /// Where the songs come from: this device, then each linked folder.
-    private var foldersSubtitle: String {
-        ([Localized.onThisDevice] + LinkedFolderStore.shared.folders.map(\.name)).joined(separator: " · ")
+    @ViewBuilder
+    private func filteredCover(_ item: AirCollection) -> some View {
+        if interfaceStyle == .clean {
+            Color.clear.aspectRatio(1, contentMode: .fit)
+                .overlay { Image(systemName: item.symbol).font(.largeTitle).accessibilityHidden(true) }
+        } else if item == .liked {
+            LikedSongsCover()
+        } else {
+            AddMusicCover()
+        }
     }
 
     private func tileText(_ title: String, subtitle: String, pinned: Bool = false) -> some View {
@@ -920,8 +1040,10 @@ struct AlbumThumb: View {
     var body: some View {
         ArtworkView(image: image, cornerRadius: 6, placeholderSymbol: "opticaldisc")
             .task(id: track?.stableId) {
+                image = nil
                 guard let track else { return }
-                image = await ArtworkManager.shared.getThumbnail(for: track)
+                let thumbnail = await ArtworkManager.shared.getThumbnail(for: track)
+                if !Task.isCancelled { image = thumbnail }
             }
     }
 }
@@ -955,7 +1077,7 @@ struct AddMusicCover: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(theme.accent.opacity(0.14))
+            .fill(LinearGradient(colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing))
             .overlay {
                 GeometryReader { geometry in
                     Image(systemName: "plus")
@@ -1450,7 +1572,10 @@ struct TrackListView: View {
                         .disabled(selectedTracks.isEmpty)
                         Divider()
                         Button(role: .destructive, action: { showBulkDeleteConfirmation = true }) {
-                            Label(Localized.deleteFiles, systemImage: "trash")
+                            Label(
+                                settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFiles,
+                                systemImage: settings.deleteFromLibraryOnly ? "minus.circle" : "trash"
+                            )
                         }
                         .disabled(selectedTracks.isEmpty)
                     } label: {
@@ -1477,11 +1602,21 @@ struct TrackListView: View {
             BulkPlaylistSelectionView(trackIds: Array(selectedTracks), onComplete: { exitBulkMode() })
                 .accentColor(settings.backgroundColorChoice.color)
         }
-        .alert(Localized.deleteFilesConfirmation, isPresented: $showBulkDeleteConfirmation) {
-            Button(Localized.delete, role: .destructive) { bulkDelete() }
+        .alert(
+            settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFilesConfirmation,
+            isPresented: $showBulkDeleteConfirmation
+        ) {
+            Button(settings.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { bulkDelete() }
             Button(Localized.cancel, role: .cancel) { }
         } message: {
-            Text(Localized.deleteFilesConfirmationMessage(selectedTracks.count))
+            Text(
+                settings.deleteFromLibraryOnly
+                    ? Localized.removeFilesFromLibraryConfirmationMessage(selectedTracks.count)
+                    : Localized.deleteFilesConfirmationMessage(selectedTracks.count)
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
+            settings = DeleteSettings.load()
         }
         .librarySearchField(search, prompt: Localized.searchSongs)
         .onAppear {
@@ -1947,6 +2082,7 @@ struct BulkPlaylistSelectionView: View {
 /// push the result onto the Library screen behind it.
 struct SearchView: View {
     let allTracks: [Track]
+    @Binding var showEqualizer: Bool
     @EnvironmentObject private var appCoordinator: AppCoordinator
     @State private var searchText = ""
     @State private var debouncedSearchText = ""
@@ -2086,8 +2222,6 @@ struct SearchView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     /// The last searches, newest first, newline-separated.
     @AppStorage("cosmos.recentSearches") private var recentSearchesStorage = ""
-    @State private var browseArtwork: [BrowseCategory: Track] = [:]
-    @State private var browseWidth: CGFloat = 0
 
     private var recentSearches: [String] {
         recentSearchesStorage.split(separator: "\n").map(String.init)
@@ -2115,6 +2249,16 @@ struct SearchView: View {
         .scrollDismissesKeyboard(.interactively)
         .background(ScreenSpecificBackgroundView(screen: .allSongs))
         .cosmosTabHeader(Localized.search)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showEqualizer = true
+                } label: {
+                    Label(Localized.equalizer, systemImage: "slider.horizontal.3")
+                }
+            }
+            .cosmosPlainBackground()
+        }
         .onChange(of: searchText) { _, newValue in
             // Cancel any existing debounce task
             debounceTask?.cancel()
@@ -2136,7 +2280,6 @@ struct SearchView: View {
             performSearch(query: debouncedSearchText)
         }
         .task(id: allTracks.count) {
-            loadBrowseArtwork()
             #if DEBUG
             // -cosmosDebugSearch <query> searches at launch, for screenshots.
             if let query = UserDefaults.standard.string(forKey: "cosmosDebugSearch"), !allTracks.isEmpty {
@@ -2267,85 +2410,25 @@ struct SearchView: View {
         }
     }
 
-    enum BrowseCategory: CaseIterable, Hashable {
-        case songs, liked, albums, artists, playlists, recentlyAdded
-
-        var title: String {
-            switch self {
-            case .songs: return Localized.allSongs
-            case .liked: return Localized.likedSongs
-            case .albums: return Localized.albums
-            case .artists: return Localized.artists
-            case .playlists: return Localized.playlists
-            case .recentlyAdded: return Localized.recentlyAdded
-            }
-        }
-
-        var color: Color {
-            switch self {
-            case .songs: return Color(red: 0.20, green: 0.42, blue: 0.85)
-            case .liked: return Color(red: 0.86, green: 0.22, blue: 0.36)
-            case .albums: return Color(red: 0.90, green: 0.50, blue: 0.12)
-            case .artists: return Color(red: 0.52, green: 0.30, blue: 0.82)
-            case .playlists: return Color(red: 0.12, green: 0.62, blue: 0.42)
-            case .recentlyAdded: return Color(red: 0.14, green: 0.55, blue: 0.70)
-            }
-        }
-
-        var route: LibraryRoute {
-            switch self {
-            case .songs, .recentlyAdded: return .allSongs
-            case .liked: return .likedSongs
-            case .albums: return .albums
-            case .artists: return .artists
-            case .playlists: return .playlists
-            }
-        }
-    }
-
-    private var isRegularWidth: Bool { horizontalSizeClass == .regular }
-
-    /// iPad's bigger tiles, where two of them still fit side by side. A
-    /// "regular" column can be phone-narrow - iPhone Duo's page on one half
-    /// of the fold - and there the big tiles stacked one per row, three of
-    /// them filling the screen.
-    private var usesLargeBrowseTiles: Bool {
-        isRegularWidth && browseWidth >= 240 * 2 + Design.Spacing.l * 3
-    }
-
-    /// Colourful tiles into the library, each with a tilted cover from it.
     private var browseSection: some View {
-        let isLarge = usesLargeBrowseTiles
-        return VStack(alignment: .leading, spacing: Design.Spacing.m) {
+        let categories: [AirCollection] = [.songs, .liked, .albums, .artists, .playlists, .recent, .folders]
+        return VStack(alignment: .leading, spacing: 2) {
             SectionTitle(Localized.browse)
-                .pagePadding()
-
-            TileGrid(minimum: isLarge ? 240 : 160, spacing: isLarge ? Design.Spacing.l : Design.Spacing.m, rowSpacing: isLarge ? Design.Spacing.l : Design.Spacing.m) {
-                ForEach(BrowseCategory.allCases, id: \.self) { category in
-                    NavigationLink(value: category.route) {
-                        BrowseTile(title: category.title, color: category.color, track: browseArtwork[category], isLarge: isLarge)
-                    }
-                    .buttonStyle(PressableButtonStyle())
+            ForEach(categories, id: \.self) { item in
+                NavigationLink(value: item.route) {
+                    CollectionLabel(item: item, browse: true)
                 }
+                .buttonStyle(PressableButtonStyle())
             }
-            .pagePadding()
+            Menu {
+                Button(Localized.addSongsFiles, systemImage: "music.note") { AppRouter.shared.requestImport() }
+                Button(Localized.addFolder, systemImage: "folder.badge.plus") { AppRouter.shared.requestImport(.folder) }
+                PlaylistImportMenuButton()
+            } label: {
+                CollectionLabel(item: .add, browse: true)
+            }
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { browseWidth = $0 }
-    }
-
-    private func loadBrowseArtwork() {
-        let withArt = allTracks.filter(\.hasArtwork)
-        guard !withArt.isEmpty else { return }
-        let favorites = Set((try? appCoordinator.getFavorites()) ?? [])
-        let newest = withArt.max { ($0.id ?? 0) < ($1.id ?? 0) }
-        var picks: [BrowseCategory: Track] = [:]
-        picks[.songs] = withArt.first
-        picks[.liked] = withArt.first { favorites.contains($0.stableId) } ?? withArt.dropFirst().first
-        picks[.albums] = withArt.dropFirst(2).first
-        picks[.artists] = withArt.dropFirst(3).first
-        picks[.playlists] = withArt.dropFirst(4).first
-        picks[.recentlyAdded] = newest
-        browseArtwork = picks
+        .pagePadding()
     }
 
     private func remember(_ query: String) {
@@ -2503,53 +2586,196 @@ struct SearchView: View {
     }
 }
 
-/// A Browse tile on the Search tab: a block of colour, its title, and one of
-/// the library's covers tilted into the corner.
-struct BrowseTile: View {
-    let title: String
-    let color: Color
-    let track: Track?
-    /// iPad: a taller tile with a bigger cover and title.
-    var isLarge = false
-    @State private var image: UIImage?
+enum AirCollection: Hashable {
+    case liked, albums, playlists, artists, songs, folders, recent, add
 
-    private var coverSide: CGFloat { isLarge ? 112 : 72 }
+    var title: String {
+        switch self {
+        case .liked: Localized.likedSongs
+        case .albums: Localized.albums
+        case .playlists: Localized.playlists
+        case .artists: Localized.artists
+        case .songs: Localized.songs
+        case .folders: Localized.folders
+        case .recent: Localized.recentlyAdded
+        case .add: Localized.addMusic
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .liked: "heart.fill"
+        case .albums: "square.stack"
+        case .playlists: "music.note.list"
+        case .artists: "music.microphone"
+        case .songs: "music.note"
+        case .folders: "folder"
+        case .recent: "clock"
+        case .add: "plus"
+        }
+    }
+
+    var route: LibraryRoute? {
+        switch self {
+        case .liked: .likedSongs
+        case .albums: .albums
+        case .playlists: .playlists
+        case .artists: .artists
+        case .songs, .recent: .allSongs
+        case .folders: .folders
+        case .add: nil
+        }
+    }
+
+    var colors: [Color] {
+        switch self {
+        case .liked: [Color(red: 0.94, green: 0.24, blue: 0.39), Color(red: 0.47, green: 0.13, blue: 0.70)]
+        case .albums: [Color(hex: "443cb0"), Color(hex: "9b69f3")]
+        case .playlists: [Color(red: 0.77, green: 0.07, blue: 0.48), Color(red: 1, green: 0.43, blue: 0.34)]
+        case .folders: [Color(hex: "7732a4"), Color(hex: "168998")]
+        case .artists: [Color(hex: "833e95"), Color(hex: "4ea4cf")]
+        case .recent: [.teal, .indigo]
+        case .songs, .add: [.pink, .purple]
+        }
+    }
+
+    @MainActor @ViewBuilder
+    func icon(style: CosmosInterfaceStyle, size: CGFloat) -> some View {
+        Group {
+            if style == .clean {
+                Image(systemName: symbol).font(.body.weight(.medium)).foregroundStyle(Color.primary)
+            } else {
+                switch self {
+                case .liked: LikedSongsCover(cornerRadius: 7)
+                case .songs: SongsCover(cornerRadius: 7)
+                case .folders: FoldersCover(cornerRadius: 7)
+                case .add: AddMusicCover(cornerRadius: 7)
+                case .albums: AlbumsCover()
+                case .artists: ArtistsCover()
+                case .playlists: PlaylistsCover()
+                case .recent: gradientCover
+                }
+            }
+        }
+        .frame(width: style == .clean ? 24 : size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    fileprivate var gradientCover: some View {
+        RoundedRectangle(cornerRadius: 7)
+            .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+            .overlay { Image(systemName: symbol).font(.system(size: 14, weight: .semibold)).foregroundStyle(.white) }
+    }
+}
+
+struct AlbumsCover: View {
+    var body: some View { AirCollection.albums.gradientCover }
+}
+
+struct PlaylistsCover: View {
+    var body: some View { AirCollection.playlists.gradientCover }
+}
+
+struct ArtistsCover: View {
+    var body: some View { AirCollection.artists.gradientCover }
+}
+
+private struct CollectionLabel: View {
+    let item: AirCollection
+    var count: Int? = nil
+    var card = false
+    var browse = false
+    @AppStorage(CosmosInterfaceStyle.storageKey) private var style: CosmosInterfaceStyle = .expressive
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            LinearGradient(colors: [color, color.opacity(0.78)], startPoint: .topLeading, endPoint: .bottomTrailing)
-
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: coverSide, height: coverSide)
-                    .clipShape(RoundedRectangle(cornerRadius: isLarge ? 8 : 6, style: .continuous))
-                    .shadow(color: .black.opacity(0.3), radius: 6, y: 3)
-                    .rotationEffect(.degrees(22))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .offset(x: coverSide * 0.2, y: coverSide * 0.17)
-                    .accessibilityHidden(true)
+        HStack(spacing: card ? 7 : 12) {
+            item.icon(style: style, size: browse ? 30 : 36)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(card ? .subheadline.bold() : .body.weight(.medium))
+                    .lineLimit(card ? 1 : nil)
+                    .minimumScaleFactor(card ? 0.85 : 1)
+                if item == .add {
+                    Text(Localized.libraryAddRowSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(card ? 1 : nil)
+                } else if card, let count {
+                    Text(count, format: .number)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-
-            Text(title)
-                .font((isLarge ? Font.title3 : Font.headline).weight(.bold))
-                .foregroundStyle(.white)
-                .lineLimit(2)
-                // The tile is a fixed height: large text shrinks a little
-                // rather than cutting "Ajoutés récemment" to "récem…".
-                .minimumScaleFactor(0.7)
-                .padding(isLarge ? Design.Spacing.l : Design.Spacing.m)
-                .padding(.trailing, coverSide * 0.66)
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            if !card {
+                if let count { Text(count, format: .number).foregroundStyle(.secondary) }
+                Image(systemName: item == .add ? "chevron.down" : "chevron.right")
+                    .font(.caption.bold()).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
         }
-        .frame(height: isLarge ? 150 : 104)
-        .clipShape(RoundedRectangle(cornerRadius: Design.Radius.artwork, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: Design.Radius.artwork, style: .continuous))
+        .foregroundStyle(Color.primary)
+        .frame(maxWidth: .infinity, minHeight: 46, maxHeight: card ? .infinity : nil, alignment: .leading)
+        .padding(card ? 9 : 0)
+        .background(Color.primary.opacity(card ? 0.075 : 0), in: RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-        .task(id: track?.stableId) {
-            guard let track else { return }
-            image = await ArtworkManager.shared.getThumbnail(for: track, maxPixelSize: 360)
+    }
+}
+
+/// Shared by Home and Library. Observe playback here so a track change
+/// only invalidates visible album cells.
+struct RecentAlbumCell: View {
+    let album: Album
+    let track: Track?
+    let artist: String?
+    var grid = false
+    @ObservedObject private var engine = PlayerEngine.shared
+    private let accent = Color(hex: "#b11491")
+    private var current: Bool { album.id != nil && engine.currentTrack?.albumId == album.id }
+
+    var body: some View {
+        let layout = grid ? AnyLayout(VStackLayout(alignment: .leading, spacing: 5)) : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            Button {
+                if let id = album.id { QuickPlay.album(id) }
+            } label: {
+                AlbumThumb(track: track)
+                    .aspectRatio(1, contentMode: .fit)
+                    .frame(width: grid ? nil : 44, height: grid ? nil : 44)
+                    .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(current ? accent : .clear, lineWidth: 2) }
+            }
+            .accessibilityLabel(Localized.play + " " + album.title)
+            HStack(spacing: 4) {
+                NavigationLink(value: album.id.map { LibraryRoute.album(id: $0) }) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(album.title).font(.subheadline.weight(.semibold))
+                            .foregroundStyle(current ? accent : Color.primary)
+                        if let artist {
+                            Text(artist).font(.footnote).foregroundStyle(current ? accent : Color.secondary)
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                if current {
+                    EqualizerBarsExact(color: accent, isActive: engine.isPlaying, isLarge: true, trackId: engine.currentTrack?.stableId)
+                        .accessibilityLabel(Localized.nowPlaying)
+                }
+                if let id = album.id {
+                    Menu {
+                        Button(Localized.play, systemImage: "play.fill") { QuickPlay.album(id) }
+                        Button(Localized.showAlbum, systemImage: "square.stack") { AppRouter.shared.open(.album(id: id)) }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel(Localized.moreOptions + " " + album.title)
+                }
+            }
         }
+        .buttonStyle(.plain)
     }
 }
 
@@ -2614,6 +2840,7 @@ struct ArtistAvatar: View {
     /// Set to look the artist's photo up online when none is saved yet.
     var photoLookupArtistId: Int64? = nil
     @ObservedObject private var theme = ThemeStore.shared
+    @AppStorage(HybridMusicAPIService.fetchArtistInfoKey) private var fetchArtistInfo = true
     @State private var artwork: UIImage?
 
     private var initial: String {
@@ -2644,16 +2871,18 @@ struct ArtistAvatar: View {
             .clipShape(Circle())
             .overlay(Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
             .accessibilityHidden(true)
-            .task(id: "\(name)|\(artworkTrack?.stableId ?? "")") {
-                if let photo = await ArtistPhotoStore.shared.cachedPhoto(for: name) {
+            .task(id: "\(name)|\(artworkTrack?.stableId ?? "")|\(fetchArtistInfo)") {
+                if fetchArtistInfo, let photo = await ArtistPhotoStore.shared.cachedPhoto(for: name) {
                     withAnimation(.easeOut(duration: 0.25)) { artwork = photo }
                     return
                 }
                 if let artworkTrack {
                     let image = await ArtworkManager.shared.getThumbnail(for: artworkTrack, maxPixelSize: 400)
                     withAnimation(.easeOut(duration: 0.25)) { artwork = image }
+                } else {
+                    artwork = nil
                 }
-                guard let artistId = photoLookupArtistId, !Task.isCancelled,
+                guard fetchArtistInfo, let artistId = photoLookupArtistId, !Task.isCancelled,
                       let photo = await ArtistPhotoStore.shared.photo(for: name, artistId: artistId) else { return }
                 withAnimation(.easeOut(duration: 0.25)) { artwork = photo }
             }

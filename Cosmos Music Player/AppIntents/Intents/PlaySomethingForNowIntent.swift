@@ -39,6 +39,7 @@ struct PlaySomethingForNowIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         IntentRuntime.begin("PlaySomethingForNowIntent")
         defer { IntentRuntime.end("PlaySomethingForNowIntent") }
+        guard MixStore.isEnabled else { throw VoiceIntentError.mixesDisabled }
         let moment: CosmosSiriActions.Moment = tonight ? .tonight : .now
         // Loading the mixes (4.5 s at most), perhaps building one mode's mix
         // and starting it (4 s): bounded, so Siri hears an answer in time.

@@ -11,7 +11,34 @@ import UIKit
 @preconcurrency import GRDB
 
 class DatabaseManager: @unchecked Sendable {
-    static let shared = DatabaseManager()
+    private final class AtomicFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+
+        var isSet: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func set() {
+            lock.lock()
+            value = true
+            lock.unlock()
+        }
+    }
+
+    private static let initializationFlag = AtomicFlag()
+
+    /// True once `DatabaseManager.shared` has begun initializing. Lets
+    /// background-only hooks avoid cold-opening the app-group SQLite database
+    /// (and triggering 0xdead10cc during WAL recovery) when nothing else needed it.
+    static var isInitialized: Bool { initializationFlag.isSet }
+
+    static let shared: DatabaseManager = {
+        initializationFlag.set()
+        return DatabaseManager()
+    }()
 
     private var dbWriter: DatabaseWriter?
     private var databaseInitializationFailureDescription: String?
@@ -287,22 +314,22 @@ class DatabaseManager: @unchecked Sendable {
             try db.execute(sql: "PRAGMA foreign_keys = ON")
         }
 
-        dbWriter = try DatabasePool(path: databaseURL.path, configuration: configuration)
-        databaseInitializationFailureDescription = nil
-
-        // The startup migrations below write to the app-group database. Ask
-        // for time to finish them, so a launch that iOS backgrounds straight
-        // away is not suspended - and killed with 0xdead10cc - mid-transaction.
-        // First access happens on the main thread at launch, which is where
-        // every crash report caught it; off-main callers simply go without.
-        let migrationTask: UIBackgroundTaskIdentifier = Thread.isMainThread
-            ? MainActor.assumeIsolated { UIApplication.shared.beginBackgroundTask(withName: "DatabaseMigrations") }
-            : .invalid
+        // Opening DatabasePool itself runs SQLite WAL recovery and acquires
+        // file locks on the app-group database, and the startup migrations
+        // below write to it. Ask iOS for background time BEFORE opening the
+        // pool so a launch that backgrounds or suspends immediately is not
+        // killed with 0xdead10cc mid-recovery or mid-transaction.
+        let startupTaskToken: MainActorBackgroundTaskToken? = Thread.isMainThread
+            ? MainActor.assumeIsolated { MainActorBackgroundTaskToken(name: "DatabaseStartup") }
+            : nil
         defer {
-            if migrationTask != .invalid {
-                MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(migrationTask) }
+            if let startupTaskToken {
+                MainActor.assumeIsolated { startupTaskToken.end() }
             }
         }
+
+        dbWriter = try DatabasePool(path: databaseURL.path, configuration: configuration)
+        databaseInitializationFailureDescription = nil
 
         let migrationSignpost = Perf.begin("Database startup migrations")
         defer { Perf.end("Database startup migrations", migrationSignpost) }
@@ -580,12 +607,50 @@ class DatabaseManager: @unchecked Sendable {
                     is_enabled INTEGER DEFAULT 0,
                     active_preset_id INTEGER REFERENCES eq_preset(id) ON DELETE SET NULL,
                     global_gain REAL DEFAULT 0.0,
+                    reverb_enabled INTEGER NOT NULL DEFAULT 0,
+                    reverb_preset TEXT NOT NULL DEFAULT 'mediumRoom',
+                    reverb_wet_dry_mix REAL NOT NULL DEFAULT 25.0,
+                    auto_switch_by_device INTEGER NOT NULL DEFAULT 0,
+                    fallback_profile_json TEXT,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
+
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS eq_audio_device (
+                    id INTEGER PRIMARY KEY,
+                    device_key TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,
+                    port_kind TEXT NOT NULL,
+                    match_scope TEXT NOT NULL,
+                    port_uid TEXT,
+                    is_custom INTEGER NOT NULL DEFAULT 0,
+                    last_connected_at INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
+
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS eq_device_profile (
+                    id INTEGER PRIMARY KEY,
+                    device_id INTEGER NOT NULL UNIQUE REFERENCES eq_audio_device(id) ON DELETE CASCADE,
+                    is_enabled INTEGER NOT NULL DEFAULT 1,
+                    eq_enabled INTEGER NOT NULL DEFAULT 1,
+                    preset_id INTEGER REFERENCES eq_preset(id) ON DELETE SET NULL,
+                    global_gain REAL NOT NULL DEFAULT 0.0,
+                    reverb_enabled INTEGER NOT NULL DEFAULT 0,
+                    reverb_preset TEXT NOT NULL DEFAULT 'mediumRoom',
+                    reverb_wet_dry_mix REAL NOT NULL DEFAULT 25.0,
+                    created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 )
             """)
 
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_eq_band_preset ON eq_band(preset_id)")
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_eq_band_index ON eq_band(band_index)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_eq_audio_device_uid ON eq_audio_device(port_uid)")
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_eq_device_profile_device ON eq_device_profile(device_id)")
 
             // Migration: Add last_played_at column if it doesn't exist
             do {
@@ -695,6 +760,20 @@ class DatabaseManager: @unchecked Sendable {
             if !existingTrackColumns.contains("artwork_path") {
                 try db.execute(sql: "ALTER TABLE track ADD COLUMN artwork_path TEXT")
                 print("✅ Database: Added artwork_path column to track table")
+            }
+
+            // Reverb & per-device auto-switch columns in eq_settings: additive with
+            // safe defaults so existing rows upgrade seamlessly.
+            let existingEQSettingsColumns = Set(try db.columns(in: "eq_settings").map(\.name))
+            for (column, definition) in [
+                ("reverb_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("reverb_preset", "TEXT NOT NULL DEFAULT 'mediumRoom'"),
+                ("reverb_wet_dry_mix", "REAL NOT NULL DEFAULT 25.0"),
+                ("auto_switch_by_device", "INTEGER NOT NULL DEFAULT 0"),
+                ("fallback_profile_json", "TEXT")
+            ] where !existingEQSettingsColumns.contains(column) {
+                try db.execute(sql: "ALTER TABLE eq_settings ADD COLUMN \(column) \(definition)")
+                print("✅ Database: Added \(column) column to eq_settings table")
             }
 
             // Albums split per track artist (issue #118): M4A album artists
@@ -1181,13 +1260,20 @@ class DatabaseManager: @unchecked Sendable {
     /// surviving grandparent says nothing about whether the folder that held
     /// the file was enumerable.
     func isPathConfirmedMissing(_ path: String) -> Bool {
-        guard !FileManager.default.fileExists(atPath: path) else { return false }
+        let fileManager = FileManager.default
+        guard !fileManager.fileExists(atPath: path) else { return false }
 
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+        let fileURL = URL(fileURLWithPath: path)
+        // An evicted iCloud file can appear as a hidden `.name.icloud` stub.
+        let placeholder = fileURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(fileURL.lastPathComponent).icloud")
+        guard !fileManager.fileExists(atPath: placeholder.path) else { return false }
+
+        let parent = fileURL.deletingLastPathComponent().path
         var parentIsDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: parent, isDirectory: &parentIsDirectory),
+        guard fileManager.fileExists(atPath: parent, isDirectory: &parentIsDirectory),
               parentIsDirectory.boolValue,
-              FileManager.default.isReadableFile(atPath: parent) else {
+              fileManager.isReadableFile(atPath: parent) else {
             return false
         }
         return true
@@ -1351,9 +1437,14 @@ class DatabaseManager: @unchecked Sendable {
         }
 
         // Outside the write block: mergeTrackReferences only reaches database
-        // tables, and a genuinely moved file must keep its cover and lyrics.
+        // tables, and a genuinely moved file must keep its external bookmark,
+        // cover, and lyrics. ExternalBookmarkStore.migrate(_:) is a no-op if
+        // the caller already moved the key with refreshed bookmark data.
         let remapping = [oldStableId: newStableId]
-        Task { await Self.migrateStableIdKeyedCaches(remapping) }
+        Task {
+            _ = try? await ExternalBookmarkStore.shared.migrate(remapping)
+            await Self.migrateStableIdKeyedCaches(remapping)
+        }
     }
 
     /// Carries the stable-ID-keyed caches that live outside the database -
@@ -1391,8 +1482,11 @@ class DatabaseManager: @unchecked Sendable {
         _ stale: Track,
         within successfullyScannedRoots: [URL]
     ) throws -> AuthoritativeRelocationReferenceResult {
+        // Use canonicalPath (matching stalePath and candidatePath) so a
+        // `/private/var/...` root never disagrees with a `/var/...` track path
+        // and skips reference transfer right before deleteTrack.
         let rootPaths = successfullyScannedRoots.map {
-            $0.standardizedFileURL.path
+            Self.canonicalPath($0.path)
         }
         let stalePath = Self.standardizedPath(stale.path)
 
@@ -2666,7 +2760,10 @@ class DatabaseManager: @unchecked Sendable {
     /// so titles differing only in case (or a space for a dash) are the same
     /// playlist as far as the database goes.
     static func playlistSlug(for title: String) -> String {
-        title.lowercased().replacingOccurrences(of: " ", with: "-")
+        title
+            .lowercased()
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
     }
 
     /// The listener's playlist already titled `title` (any case), which a
@@ -2856,15 +2953,25 @@ class DatabaseManager: @unchecked Sendable {
             let playlistItem = PlaylistItem(playlistId: playlistId, position: maxPosition + 1, trackStableId: trackStableId)
             print("🎵 Creating playlist item with position \(maxPosition + 1)")
             try playlistItem.insert(db)
+            let now = Int64(Date().timeIntervalSince1970)
+            _ = try Playlist
+                .filter(Column("id") == playlistId)
+                .updateAll(db, Column("updated_at").set(to: now))
             print("✅ Successfully added track to playlist")
         }
     }
 
     func removeFromPlaylist(playlistId: Int64, trackStableId: String) throws {
         try write { db in
-            _ = try PlaylistItem
+            let deleted = try PlaylistItem
                 .filter(Column("playlist_id") == playlistId && Column("track_stable_id") == trackStableId)
                 .deleteAll(db)
+            if deleted > 0 {
+                let now = Int64(Date().timeIntervalSince1970)
+                _ = try Playlist
+                    .filter(Column("id") == playlistId)
+                    .updateAll(db, Column("updated_at").set(to: now))
+            }
         }
     }
 
@@ -2909,7 +3016,40 @@ class DatabaseManager: @unchecked Sendable {
                     .updateAll(db, Column("position").set(to: index))
             }
 
+            let now = Int64(Date().timeIntervalSince1970)
+            _ = try Playlist
+                .filter(Column("id") == playlistId)
+                .updateAll(db, Column("updated_at").set(to: now))
+
             print("✅ Successfully reordered playlist items")
+        }
+    }
+
+    /// Replaces a playlist's items and metadata from a newer cloud state file
+    /// in a single transaction (preserving exact order, removals, and renames).
+    func replacePlaylistFromCloud(
+        playlistId: Int64,
+        title: String,
+        updatedAt: Int64,
+        trackStableIds: [String]
+    ) throws {
+        try write { db in
+            _ = try PlaylistItem
+                .filter(Column("playlist_id") == playlistId)
+                .deleteAll(db)
+
+            for (index, trackId) in trackStableIds.enumerated() {
+                let item = PlaylistItem(playlistId: playlistId, position: index, trackStableId: trackId)
+                try item.insert(db)
+            }
+
+            _ = try Playlist
+                .filter(Column("id") == playlistId)
+                .updateAll(
+                    db,
+                    Column("title").set(to: title),
+                    Column("updated_at").set(to: updatedAt)
+                )
         }
     }
 
@@ -3194,6 +3334,119 @@ class DatabaseManager: @unchecked Sendable {
             try settings.save(db)
         }
     }
+
+    // MARK: - Per-Device EQ Operations
+
+    func getAllEQAudioDevices() async throws -> [EQAudioDevice] {
+        return try read { db in
+            try EQAudioDevice
+                .order(
+                    Column("match_scope").asc,
+                    Column("last_connected_at").desc,
+                    Column("name").collating(.localizedCaseInsensitiveCompare).asc
+                )
+                .fetchAll(db)
+        }
+    }
+
+    func getEQAudioDevice(id: Int64) async throws -> EQAudioDevice? {
+        return try read { db in
+            try EQAudioDevice.fetchOne(db, key: id)
+        }
+    }
+
+    @discardableResult
+    func upsertEQAudioDevice(_ device: EQAudioDevice) async throws -> EQAudioDevice {
+        return try write { db in
+            if var existing = try EQAudioDevice
+                .filter(Column("device_key") == device.deviceKey)
+                .fetchOne(db) {
+                existing.name = device.name
+                existing.portKind = device.portKind
+                existing.matchScope = device.matchScope
+                if let uid = device.portUID, !uid.isEmpty {
+                    existing.portUID = uid
+                }
+                if !device.isCustom {
+                    existing.isCustom = false
+                }
+                if let lastConnected = device.lastConnectedAt {
+                    existing.lastConnectedAt = max(existing.lastConnectedAt ?? 0, lastConnected)
+                }
+                existing.updatedAt = device.updatedAt
+                try existing.update(db)
+                return existing
+            }
+
+            if let uid = device.portUID, !uid.isEmpty,
+               device.matchScope == .specificDevice,
+               var existingByUID = try EQAudioDevice
+                .filter(Column("port_uid") == uid && Column("match_scope") == DeviceMatchScope.specificDevice.rawValue)
+                .fetchOne(db) {
+                existingByUID.name = device.name
+                existingByUID.portKind = device.portKind
+                existingByUID.isCustom = false
+                if let lastConnected = device.lastConnectedAt {
+                    existingByUID.lastConnectedAt = max(existingByUID.lastConnectedAt ?? 0, lastConnected)
+                }
+                existingByUID.updatedAt = device.updatedAt
+                try existingByUID.update(db)
+                return existingByUID
+            }
+
+            var inserted = device
+            try inserted.insert(db)
+            inserted.id = db.lastInsertedRowID
+            return inserted
+        }
+    }
+
+    func deleteEQAudioDevice(id: Int64) async throws {
+        try write { db in
+            _ = try EQAudioDevice.deleteOne(db, key: id)
+        }
+    }
+
+    func getAllEQDeviceProfiles() async throws -> [EQDeviceProfile] {
+        return try read { db in
+            try EQDeviceProfile
+                .order(Column("updated_at").desc)
+                .fetchAll(db)
+        }
+    }
+
+    @discardableResult
+    func saveEQDeviceProfile(_ profile: EQDeviceProfile) async throws -> EQDeviceProfile {
+        return try write { db in
+            if var existing = try EQDeviceProfile
+                .filter(Column("device_id") == profile.deviceId)
+                .fetchOne(db) {
+                existing.isEnabled = profile.isEnabled
+                existing.eqEnabled = profile.eqEnabled
+                existing.presetId = profile.presetId
+                existing.globalGain = profile.globalGain
+                existing.reverbEnabled = profile.reverbEnabled
+                existing.reverbPreset = profile.reverbPreset
+                existing.reverbWetDryMix = profile.reverbWetDryMix
+                existing.updatedAt = profile.updatedAt
+                try existing.update(db)
+                return existing
+            }
+
+            var inserted = profile
+            try inserted.insert(db)
+            inserted.id = db.lastInsertedRowID
+            return inserted
+        }
+    }
+
+    func deleteEQDeviceProfile(forDeviceId deviceId: Int64) async throws {
+        try write { db in
+            _ = try EQDeviceProfile
+                .filter(Column("device_id") == deviceId)
+                .deleteAll(db)
+        }
+    }
 }
 
 private extension String {
@@ -3396,9 +3649,9 @@ final class DatabaseSuspensionCoordinator {
         // The database is not kept alive for the scan instead: it lives in the
         // app group container, and a held SQLite lock at suspension is the
         // 0xdead10cc kill this whole class exists to prevent.
-        if shouldSuspend, LibraryIndexer.shared.isIndexing {
+        if shouldSuspend, let indexer = LibraryIndexer.sharedIfInitialized, indexer.isIndexing {
             print("⏸️ Stopping the library scan before suspending the database")
-            LibraryIndexer.shared.stop()
+            indexer.stop()
         }
 
         NotificationCenter.default.post(
@@ -3435,6 +3688,40 @@ final class DatabaseSuspensionCoordinator {
     /// lost by waiting for the app to come back to the foreground.
     fileprivate func resumeScanIfAppropriate() {
         guard !isSuspended, !isInBackground else { return }
-        LibraryIndexer.shared.resumeInterruptedScan()
+        LibraryIndexer.sharedIfInitialized?.resumeInterruptedScan()
+    }
+}
+
+/// Idempotent `UIBackgroundTaskIdentifier` wrapper whose expiration handler
+/// always ends the task cleanly on the main actor.
+@MainActor
+final class MainActorBackgroundTaskToken {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var onExpire: (@MainActor () -> Void)?
+
+    var isValid: Bool { identifier != .invalid }
+
+    init(name: String, onExpire: (@MainActor () -> Void)? = nil) {
+        self.onExpire = onExpire
+        self.identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.expire()
+            }
+        }
+    }
+
+    private func expire() {
+        let handler = onExpire
+        onExpire = nil
+        handler?()
+        end()
+    }
+
+    func end() {
+        onExpire = nil
+        guard identifier != .invalid else { return }
+        let id = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(id)
     }
 }

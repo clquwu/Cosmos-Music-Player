@@ -47,11 +47,14 @@ final class ThemeStore: ObservableObject {
     static let shared = ThemeStore()
 
     @Published private(set) var accent: Color
+    @Published private(set) var deleteFromLibraryOnly: Bool
 
     private var observers: [NSObjectProtocol] = []
 
     private init() {
-        accent = DeleteSettings.load().backgroundColorChoice.color
+        let initial = DeleteSettings.load()
+        accent = initial.backgroundColorChoice.color
+        deleteFromLibraryOnly = initial.deleteFromLibraryOnly
         for name in [Notification.Name.cosmosSettingsDidChange, Notification.Name("BackgroundColorChanged")] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
                 Task { @MainActor in
@@ -62,9 +65,13 @@ final class ThemeStore: ObservableObject {
     }
 
     private func reload() {
-        let newAccent = DeleteSettings.load().backgroundColorChoice.color
+        let loaded = DeleteSettings.load()
+        let newAccent = loaded.backgroundColorChoice.color
         if newAccent != accent {
             accent = newAccent
+        }
+        if loaded.deleteFromLibraryOnly != deleteFromLibraryOnly {
+            deleteFromLibraryOnly = loaded.deleteFromLibraryOnly
         }
     }
 }
@@ -141,18 +148,18 @@ struct PlayShuffleButtons: View {
         // album page.
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Design.Spacing.m) {
-                button(Localized.play, systemImage: "play.fill", action: onPlay)
+                button(Localized.play, systemImage: "play.fill", prominent: true, action: onPlay)
                 button(Localized.shuffle, systemImage: "shuffle", action: onShuffle)
             }
             VStack(spacing: Design.Spacing.m) {
-                button(Localized.play, systemImage: "play.fill", action: onPlay)
+                button(Localized.play, systemImage: "play.fill", prominent: true, action: onPlay)
                 button(Localized.shuffle, systemImage: "shuffle", action: onShuffle)
             }
         }
         .disabled(isDisabled)
     }
 
-    private func button(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
+    private func button(_ title: String, systemImage: String, prominent: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
                 .font(.headline)
@@ -160,10 +167,8 @@ struct PlayShuffleButtons: View {
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, minHeight: Design.Size.actionButtonHeight)
                 .padding(.horizontal, Design.Spacing.s)
-                .foregroundStyle(theme.accent)
-                // A solid fill, as Music does: a faint accent wash read as
-                // disabled over the halo.
-                .background(SurfaceColor.control, in: Capsule())
+                .foregroundStyle(prominent ? Color.white : Color.primary)
+                .background(prominent ? theme.accent : SurfaceColor.control, in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
                 .contentShape(Capsule())
         }
@@ -188,9 +193,12 @@ struct PressableButtonStyle: ButtonStyle {
 /// title, a tappable subtitle, a line of details, then Play / Shuffle.
 struct DetailHeader<Cover: View>: View {
     let title: String
+    var onEditTitle: (() -> Void)? = nil
     var subtitle: String? = nil
     var onSubtitleTap: (() -> Void)? = nil
     var detail: String? = nil
+    var albumLayout = false
+    @Environment(\.dynamicTypeSize) private var typeSize
     var isPlayDisabled: Bool = false
     let onPlay: () -> Void
     let onShuffle: () -> Void
@@ -224,7 +232,6 @@ struct DetailHeader<Cover: View>: View {
         }
     }
 
-    /// Phone: cover on top, everything centred beneath it.
     private var compactBody: some View {
         VStack(spacing: Design.Spacing.l) {
             cover()
@@ -263,26 +270,50 @@ struct DetailHeader<Cover: View>: View {
 
     private func titleBlock(alignment: HorizontalAlignment) -> some View {
         let textAlignment: TextAlignment = alignment == .center ? .center : .leading
+        let titleText = Text(title)
+            .font(isInDetailPanel ? .title.weight(.bold) : horizontalSizeClass == .regular ? .largeTitle.weight(.bold) : .title2.weight(.bold))
+            .multilineTextAlignment(textAlignment)
+            // Beside the cover, a long title - a mix named "Karl Casey
+            // and Protoje" - was cut to one line ("Karl Casey et…"):
+            // up to two lines, shrinking a little before it cuts. The
+            // fixed height makes the row grow for the second line rather
+            // than squeeze it. The phone's centred title keeps every line.
+            .lineLimit(alignment == .center ? nil : 2)
+            .minimumScaleFactor(alignment == .center ? 1 : 0.75)
+            .fixedSize(horizontal: false, vertical: true)
+
         return VStack(alignment: alignment, spacing: Design.Spacing.xs) {
-            Text(title)
-                .font(isInDetailPanel ? .title.weight(.bold) : horizontalSizeClass == .regular ? .largeTitle.weight(.bold) : .title2.weight(.bold))
-                .multilineTextAlignment(textAlignment)
-                // Beside the cover, a long title - a mix named "Karl Casey
-                // and Protoje" - was cut to one line ("Karl Casey et…"):
-                // up to two lines, shrinking a little before it cuts. The
-                // fixed height makes the row grow for the second line rather
-                // than squeeze it. The phone's centred title keeps every line.
-                .lineLimit(alignment == .center ? nil : 2)
-                .minimumScaleFactor(alignment == .center ? 1 : 0.75)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
+            if let onEditTitle {
+                Button(action: onEditTitle) {
+                    HStack(spacing: Design.Spacing.s) {
+                        titleText
+                        Image(systemName: "pencil")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+                    .padding(.horizontal, Design.Spacing.m)
+                    .padding(.vertical, Design.Spacing.xs + 2)
+                    .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: Design.Radius.artwork, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Localized.editPlaylist)
+                .accessibilityValue(title)
+            } else {
+                titleText
+                    .accessibilityAddTraits(.isHeader)
+            }
 
             if let subtitle, !subtitle.isEmpty {
                 if let onSubtitleTap {
                     Button(action: onSubtitleTap) {
-                        Text(subtitle)
-                            .font(.title3)
-                            .foregroundStyle(theme.accent)
+                        HStack(spacing: 5) {
+                            Text(subtitle)
+                            if albumLayout {
+                                Image(systemName: "chevron.right").font(.caption.bold()).accessibilityHidden(true)
+                            }
+                        }
+                            .font(albumLayout ? .headline : .title3)
+                            .foregroundStyle(albumLayout ? Color.primary : theme.accent)
                             .multilineTextAlignment(textAlignment)
                     }
                     .buttonStyle(.plain)

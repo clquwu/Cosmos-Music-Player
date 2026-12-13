@@ -84,13 +84,13 @@ final class AppRouter: ObservableObject {
     }
     @Published var paths: [AppTab: NavigationPath] = [:]
     @Published var isPlayerPresented = false
-    /// Bumped to ask the Library tab to open the file importer, e.g. from
-    /// Home's welcome screen on an empty library.
-    @Published private(set) var importRequest = 0
+    /// Keep the request until Library appears, including on its first visit.
+    enum ImportRequest { case files, folder }
+    @Published var importRequest: ImportRequest?
 
-    func requestImport() {
+    func requestImport(_ request: ImportRequest = .files) {
+        importRequest = request
         selectedTab = .library
-        importRequest += 1
     }
 
     private init() {}
@@ -265,6 +265,11 @@ private struct PlaylistRouteView: View {
             playlist = try? DatabaseManager.shared.getAllPlaylists().first { $0.id == playlistId }
             didLoad = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LibraryNeedsRefresh"))) { _ in
+            if let refreshed = try? DatabaseManager.shared.getAllPlaylists().first(where: { $0.id == playlistId }) {
+                playlist = refreshed
+            }
+        }
     }
 }
 
@@ -311,6 +316,7 @@ final class NowPlayingPresence: ObservableObject {
 struct RootTabView: View {
     let tracks: [Track]
     @Binding var showSettings: Bool
+    @Binding var showEqualizer: Bool
     let onRefresh: () async -> (before: Int, after: Int)
     let onManualSync: (() async -> (before: Int, after: Int))?
 
@@ -362,12 +368,18 @@ struct RootTabView: View {
             .detectsFoldableDisplay()
             .readsPageMargin()
             .tint(theme.accent)
-            .fullScreenCover(isPresented: $router.isPlayerPresented) {
+            .fullScreenCover(isPresented: $router.isPlayerPresented, onDismiss: {
+                NavigationBarSafeAreaRepair.schedule()
+            }) {
                 PlayerView()
                     .environmentObject(AppCoordinator.shared)
                     .tint(theme.accent)
                     .accentColor(theme.accent)
+                    .preferredColorScheme(.dark)
                     .navigationTransition(.zoom(sourceID: MiniPlayerView.transitionID, in: playerTransition))
+            }
+            .onChange(of: router.selectedTab) { _, _ in
+                NavigationBarSafeAreaRepair.schedule()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("NavigateToArtistFromPlayer"))) { notification in
                 guard let artist = notification.userInfo?["artist"] as? Artist else { return }
@@ -423,7 +435,12 @@ struct RootTabView: View {
         TabView(selection: $router.selectedTab) {
             Tab(Localized.home, systemImage: "house", value: AppTab.home) {
                 stack(for: .home) {
-                    HomeView(tracks: tracks, showSettings: $showSettings, onManualSync: onManualSync)
+                    HomeView(
+                        tracks: tracks,
+                        showSettings: $showSettings,
+                        showEqualizer: $showEqualizer,
+                        onManualSync: onManualSync
+                    )
                 }
             }
             .customizationID("cosmos.tab.home")
@@ -435,6 +452,7 @@ struct RootTabView: View {
                     LibraryView(
                         tracks: tracks,
                         showSettings: $showSettings,
+                        showEqualizer: $showEqualizer,
                         onRefresh: onRefresh,
                         onManualSync: onManualSync
                     )
@@ -444,7 +462,7 @@ struct RootTabView: View {
 
             Tab(value: AppTab.search, role: .search) {
                 stack(for: .search) {
-                    SearchView(allTracks: tracks)
+                    SearchView(allTracks: tracks, showEqualizer: $showEqualizer)
                 }
             }
             .customizationID("cosmos.tab.search")
@@ -610,12 +628,15 @@ private struct DefaultSidebarPlacement: ViewModifier {
     private static let debugForcesSidebar = false
     #endif
 
+    @State private var opensSidebar: Bool = Self.initialOpensSidebar()
+
     func body(content: Content) -> some View {
-        // Read before the tab view is first built, so the first frame
-        // already has the right bar. Every iPad is wider than 1100 points in
-        // landscape and narrower in portrait (the 13-inch is 1032).
-        GeometryReader { geometry in
-            let placement: AdaptableTabBarPlacement = Self.opensSidebar(in: geometry) ? .sidebar : .tabBar
+        // Avoid wrapping the root TabView in a GeometryReader: an extra
+        // container between the root UIHostingController and UITabBarController
+        // breaks top safe-area restoration after interactive zoom dismissals
+        // (e.g. swiping down to minimize the player while Lyrics is open).
+        let placement: AdaptableTabBarPlacement = opensSidebar ? .sidebar : .tabBar
+        Group {
             if #available(iOS 27.0, *) {
                 content
                     .defaultAdaptableTabBarPlacement(placement)
@@ -624,6 +645,25 @@ private struct DefaultSidebarPlacement: ViewModifier {
                 content.defaultAdaptableTabBarPlacement(placement)
             }
         }
+        .onGeometryChange(for: Bool.self) { geometry in
+            Self.opensSidebar(in: geometry)
+        } action: { newValue in
+            if opensSidebar != newValue {
+                opensSidebar = newValue
+            }
+        }
+    }
+
+    @MainActor
+    private static func initialOpensSidebar() -> Bool {
+        if debugForcesSidebar { return true }
+        let width = UIApplication.shared.connectedScenes
+            .compactMap { scene -> CGFloat? in
+                guard let windowScene = scene as? UIWindowScene else { return nil }
+                return windowScene.keyWindow?.bounds.width ?? windowScene.windows.first?.bounds.width
+            }
+            .first ?? 0
+        return width >= 1100
     }
 
     nonisolated static func opensSidebar(in geometry: GeometryProxy) -> Bool {
@@ -638,6 +678,65 @@ private struct DefaultSidebarPlacement: ViewModifier {
     nonisolated private static func isFoldableHeldOpenLikeABook(_ geometry: GeometryProxy) -> Bool {
         guard #available(iOS 27.1, *), geometry.size.width > geometry.size.height else { return false }
         return !geometry.reservedRegions(kind: .division, options: .includeInactive).isEmpty
+    }
+}
+
+/// Guards against a UIKit/SwiftUI zoom-dismissal bug where swiping down to
+/// dismiss a `.fullScreenCover` with `.navigationTransition(.zoom)` while an
+/// embedded scroll view (Lyrics) is open leaves the underlying tab's
+/// `UINavigationBar` laid out with a zeroed top safe area (overlapping the
+/// status bar). No-op whenever the bar is already below the top safe area.
+@MainActor
+private enum NavigationBarSafeAreaRepair {
+    static func schedule() {
+        repair()
+        DispatchQueue.main.async { repair() }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            repair()
+        }
+    }
+
+    static func repair() {
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows where window.isKeyWindow || !window.isHidden {
+                let topInset = window.safeAreaInsets.top
+                guard topInset > 0, let root = window.rootViewController else { continue }
+                repairHierarchy(root, in: window, expectedTopInset: topInset)
+            }
+        }
+    }
+
+    private static func repairHierarchy(_ vc: UIViewController, in window: UIWindow, expectedTopInset: CGFloat) {
+        if let nav = vc as? UINavigationController,
+           !nav.isNavigationBarHidden,
+           nav.navigationBar.window === window,
+           nav.navigationBar.bounds.height > 0 {
+            let barTop = nav.navigationBar.convert(nav.navigationBar.bounds, to: window).minY
+            if barTop < expectedTopInset - 1 {
+                UIView.performWithoutAnimation {
+                    window.rootViewController?.view.setNeedsLayout()
+                    window.rootViewController?.view.layoutIfNeeded()
+                    nav.view.setNeedsLayout()
+                    nav.view.layoutIfNeeded()
+                    nav.navigationBar.setNeedsLayout()
+                    nav.navigationBar.layoutIfNeeded()
+
+                    let updatedTop = nav.navigationBar.convert(nav.navigationBar.bounds, to: window).minY
+                    if updatedTop < expectedTopInset - 1 {
+                        nav.setNavigationBarHidden(true, animated: false)
+                        nav.setNavigationBarHidden(false, animated: false)
+                        nav.view.setNeedsLayout()
+                        nav.view.layoutIfNeeded()
+                    }
+                }
+            }
+        }
+
+        for child in vc.children {
+            repairHierarchy(child, in: window, expectedTopInset: expectedTopInset)
+        }
     }
 }
 

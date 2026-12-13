@@ -286,10 +286,32 @@ final class ICloudDeletionMonitor: NSObject {
         // nothing about this library (and assess() would only drop it).
         let removed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey], under: queryRootPath)
         let added = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateAddedItemsKey], under: queryRootPath)
+        let changed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateChangedItemsKey], under: queryRootPath)
         addedPaths.formUnion(added)
-        guard !removed.isEmpty else { return }
-        print("🗑️ iCloud reported \(removed.count) removed file(s) - verifying in \(Int(Self.confirmationDelay))s")
-        consider(paths: removed, wait: Self.confirmationDelay, isRemovalEvent: true)
+
+        // A file iCloud just added or updated is alive (e.g. an atomic
+        // replace or re-sync that briefly emitted a removal event). Drop any
+        // pending candidate and clear stale RemovalConfirmationGuard state so
+        // it cannot confirm on a later blip.
+        let alivePaths = Set(added).union(changed)
+        if !alivePaths.isEmpty {
+            var forgottenIds: [String] = []
+            for path in alivePaths {
+                if candidates.removeValue(forKey: path) != nil {
+                    forgottenIds.append(DatabaseManager.generatePathStableId(forPath: path))
+                }
+            }
+            if !forgottenIds.isEmpty {
+                FileCleanupManager.forgetAbsences(forgottenIds)
+            }
+        }
+
+        // Ignore removals that iCloud also reported added/changed in the same
+        // batch (atomic save / conflict resolution).
+        let netRemoved = removed.filter { !alivePaths.contains($0) }
+        guard !netRemoved.isEmpty else { return }
+        print("🗑️ iCloud reported \(netRemoved.count) removed file(s) - verifying in \(Int(Self.confirmationDelay))s")
+        consider(paths: netRemoved, wait: Self.confirmationDelay, isRemovalEvent: true)
     }
 
     /// Records that the current, gathered query lists at least one file in
@@ -320,6 +342,26 @@ final class ICloudDeletionMonitor: NSObject {
     func trustedRemovalEventPaths() -> Set<String> {
         guard isICloudUsable, hasListedFilesThisSession else { return [] }
         return Set(candidates.values.filter(\.isRemovalEvent).map(\.path))
+    }
+
+    /// Whether iCloud's gathered metadata query currently lists `path`
+    /// (downloaded or not). Returns `nil` when iCloud is unavailable, the
+    /// query is not ready, or `path` is outside the iCloud music folder.
+    /// Used by scan reconciliation and orphan cleanup so they never delete an
+    /// iCloud track that iCloud itself still knows about.
+    func isListedByICloud(_ path: String) -> Bool? {
+        guard isICloudUsable,
+              let query, hasGathered, !query.isGathering,
+              let queryRootPath else {
+            return nil
+        }
+        let canonical = DatabaseManager.canonicalPath(path)
+        guard canonical == queryRootPath || canonical.hasPrefix(queryRootPath + "/") else {
+            return nil
+        }
+        let present = presentFilesCache ?? Self.presentFiles(in: query, under: queryRootPath)
+        presentFilesCache = present
+        return present[canonical] != nil
     }
 
     private static func paths(in value: Any?, under rootPath: String?) -> [String] {
@@ -476,6 +518,11 @@ final class ICloudDeletionMonitor: NSObject {
     /// What the off-main pass made of the due candidates.
     private struct Assessment: @unchecked Sendable {
         var reappeared = false
+        /// Stable IDs of tracks that came back on disk or whose absence is
+        /// not authoritative (e.g. `.name.icloud` placeholder, unavailable
+        /// parent), so their stale RemovalConfirmationGuard entries are
+        /// cleared instead of confirming on a later transient blip.
+        var forgottenStableIds: [String] = []
         /// No longer candidates: back on disk, row already gone, absence not
         /// authoritative, or outside the roots this monitor judges.
         var dropped: [String] = []
@@ -530,6 +577,12 @@ final class ICloudDeletionMonitor: NSObject {
             Self.assess(duePaths, documentsURL: documentsURL, iCloudRoot: iCloudRoot, iCloudReady: iCloudReady)
         }.value
         for path in assessment.dropped { candidates[path] = nil }
+        if !assessment.forgottenStableIds.isEmpty {
+            let idsToForget = assessment.forgottenStableIds
+            await Task.detached(priority: .utility) {
+                FileCleanupManager.forgetAbsences(idsToForget)
+            }.value
+        }
 
         if assessment.reappeared {
             FileCleanupManager.shared.noteMissingFileReappeared()
@@ -547,12 +600,22 @@ final class ICloudDeletionMonitor: NSObject {
                 let present = presentFilesCache ?? Self.presentFiles(in: query, under: queryRootPath)
                 presentFilesCache = present
                 iCloudPresent = present
+                var listedIds: [String] = []
                 assessment.iCloudMissing.removeAll { track in
                     let path = DatabaseManager.canonicalPath(track.path)
                     guard present[path] != nil else { return false }
                     // iCloud still knows this file (evicted, mid-sync).
                     candidates[path] = nil
+                    listedIds.append(track.stableId)
                     return true
+                }
+                if !listedIds.isEmpty {
+                    // Drop any pending RemovalConfirmationGuard observation
+                    // recorded by an earlier scan so scan reconciliation or
+                    // orphan cleanup cannot delete a track iCloud still lists.
+                    await Task.detached(priority: .utility) {
+                        FileCleanupManager.forgetAbsences(listedIds)
+                    }.value
                 }
             } else {
                 // The query restarted while the pass ran: look again later.
@@ -687,21 +750,27 @@ final class ICloudDeletionMonitor: NSObject {
         if !iCloudMissing.isEmpty || !localMissing.isEmpty {
             let removing = localMissing + iCloudMissing
             let sizes = Set(removing.compactMap(\.fileSize).filter { $0 > 0 })
+            let removingFileNames = Set(removing.map { URL(fileURLWithPath: $0.path).lastPathComponent.lowercased() })
             let listed = iCloudMissing.isEmpty
                 ? [:]
-                : (iCloudPresent ?? [:]).filter { sizes.contains($0.value) || $0.value == Self.unknownSize }
+                : (iCloudPresent ?? [:]).filter { path, size in
+                    sizes.contains(size)
+                        || size == Self.unknownSize
+                        || removingFileNames.contains(URL(fileURLWithPath: path).lastPathComponent.lowercased())
+                }
             let added = addedPaths
-            addedPaths.removeAll()
             let localRoot = localMissing.isEmpty ? nil : documentsURL
             let unindexed = await Task.detached(priority: .utility) {
                 Self.unindexedFiles(added: added, listed: listed, localRoot: localRoot, sizes: sizes)
             }.value
 
-            // A scan may have started while the lookup ran.
+            // A scan may have started while the lookup ran. Preserve
+            // `addedPaths` if we bail out so the next pass still sees them.
             guard !LibraryIndexer.shared.isIndexing else {
                 scheduleVerification(after: Self.busyRetryDelay)
                 return
             }
+            addedPaths.subtract(added)
 
             let checkedAt = Date()
             pruneRescannedPaths(now: checkedAt)
@@ -766,7 +835,22 @@ final class ICloudDeletionMonitor: NSObject {
                 print("🗑️ iCloud changed during verification - not removing anything it saw")
                 return
             }
-            await FileCleanupManager.shared.removeVerifiedMissingTracks(iCloudMissing, within: [iCloudRoot])
+            // Re-check against the latest iCloud listing in case a replaced or
+            // re-synced file reappeared while verification awaited.
+            var reappearedIds: [String] = []
+            iCloudMissing.removeAll { track in
+                if isListedByICloud(track.path) == true {
+                    reappearedIds.append(track.stableId)
+                    return true
+                }
+                return false
+            }
+            if !reappearedIds.isEmpty {
+                FileCleanupManager.forgetAbsences(reappearedIds)
+            }
+            if !iCloudMissing.isEmpty {
+                await FileCleanupManager.shared.removeVerifiedMissingTracks(iCloudMissing, within: [iCloudRoot])
+            }
         }
     }
 
@@ -793,6 +877,11 @@ final class ICloudDeletionMonitor: NSObject {
             if fileManager.fileExists(atPath: path) {
                 result.dropped.append(path)
                 result.reappeared = true
+                if let track = try? databaseManager.getTrack(byPath: path) {
+                    result.forgottenStableIds.append(track.stableId)
+                } else {
+                    result.forgottenStableIds.append(DatabaseManager.generatePathStableId(forPath: path))
+                }
                 continue
             }
             guard let track = try? databaseManager.getTrack(byPath: path) else {
@@ -805,6 +894,7 @@ final class ICloudDeletionMonitor: NSObject {
                     result.localMissing.append(track)
                 } else {
                     result.dropped.append(path)
+                    result.forgottenStableIds.append(track.stableId)
                 }
             } else if path.contains("/Mobile Documents/") || isInside(path, iCloudRootPath) {
                 // Not this app's music folder - another app's folder in
@@ -830,6 +920,7 @@ final class ICloudDeletionMonitor: NSObject {
                 guard iCloudRootReadable == true else { continue }
                 guard databaseManager.isPathConfirmedMissing(path, within: [iCloudRoot]) else {
                     result.dropped.append(path)
+                    result.forgottenStableIds.append(track.stableId)
                     continue
                 }
                 result.iCloudMissing.append(track)

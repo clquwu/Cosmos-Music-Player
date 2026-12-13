@@ -254,9 +254,11 @@ class FileCleanupManager: ObservableObject {
             let missingTracks = absentTracks.filter {
                 databaseManager.isPathConfirmedMissing($0.path, within: roots)
             }
-            let temporarilyUnavailableCount = absentTracks.count - missingTracks.count
-            if temporarilyUnavailableCount > 0 {
-                print("🧹 🛡️ Preserving \(temporarilyUnavailableCount) track(s) whose parent directory is unavailable")
+            let missingIds = Set(missingTracks.map(\.stableId))
+            let unconfirmedTracks = absentTracks.filter { !missingIds.contains($0.stableId) }
+            if !unconfirmedTracks.isEmpty {
+                RemovalConfirmationGuard.forget(unconfirmedTracks.map(\.stableId))
+                print("🧹 🛡️ Preserving \(unconfirmedTracks.count) track(s) whose parent directory is unavailable or placeholder exists")
             }
             guard !missingTracks.isEmpty else { return }
 
@@ -269,7 +271,8 @@ class FileCleanupManager: ObservableObject {
                 missingTracks,
                 absentTracks: absentTracks
             )
-            let judgedTracks = withholdingMassICloudAbsence(settledTracks)
+            let (unlistedTracks, iCloudListedIds) = withholdingICloudListedTracks(settledTracks)
+            let judgedTracks = withholdingMassICloudAbsence(unlistedTracks)
             let confirmedIds = RemovalConfirmationGuard.confirmedRemovals(among: judgedTracks)
             let confirmedTracks = judgedTracks.filter { confirmedIds.contains($0.stableId) }
             // Withheld rows used to wait for another scan 15 min - 36 h later,
@@ -281,7 +284,9 @@ class FileCleanupManager: ObservableObject {
             // in a linked folder get their second look here - except those
             // held as unsettled, which only a later scan's walk can clear.
             let withheldTracks = missingTracks.filter {
-                !confirmedIds.contains($0.stableId) && !heldLinkedIds.contains($0.stableId)
+                !confirmedIds.contains($0.stableId)
+                    && !heldLinkedIds.contains($0.stableId)
+                    && !iCloudListedIds.contains($0.stableId)
             }
             var monitorPaths: [String] = []
             var linkedWithheld: [UUID: [String]] = [:]
@@ -302,8 +307,13 @@ class FileCleanupManager: ObservableObject {
             var removedIds: [String] = []
             for track in confirmedTracks {
                 // The guard and the hand-offs above awaited: a file that came
-                // back meanwhile (or its iCloud placeholder) keeps its row.
-                guard Self.isAbsentWithoutPlaceholder(track.path) else { continue }
+                // back meanwhile (or its iCloud placeholder / live listing)
+                // keeps its row.
+                guard Self.isAbsentWithoutPlaceholder(track.path),
+                      ICloudDeletionMonitor.shared.isListedByICloud(track.path) != true else {
+                    RemovalConfirmationGuard.forget([track.stableId])
+                    continue
+                }
                 do {
                     // Parent readability above established that this absence is
                     // authoritative. Give a newly-indexed row one conservative
@@ -518,7 +528,8 @@ class FileCleanupManager: ObservableObject {
             // pass deleted them (plus favourites and playlist entries) 15
             // seconds later. Called even with nothing missing so the guard
             // can see earlier absences reappear.
-            nonExistentTracks = withholdingMassICloudAbsence(nonExistentTracks)
+            let (unlistedTracks, _) = withholdingICloudListedTracks(nonExistentTracks)
+            nonExistentTracks = withholdingMassICloudAbsence(unlistedTracks)
             let confirmedIds = RemovalConfirmationGuard.confirmedRemovals(among: nonExistentTracks)
             // See reconcileMissingFiles: withheld rows get a prompt re-check.
             // The monitor ignores external/bookmarked rows.
@@ -530,16 +541,42 @@ class FileCleanupManager: ObservableObject {
             // Auto-clean files that don't exist anywhere
             if !nonExistentTracks.isEmpty {
                 print("🧹 Auto-cleaning \(nonExistentTracks.count) files that don't exist anywhere")
-                
+                let internalRoots = [documentsURL] + [iCloudFolderURL].compactMap { $0 }
+                var removedIds: [String] = []
+
                 for track in nonExistentTracks {
+                    let trackURL = URL(fileURLWithPath: track.path)
+                    let isInternal = internalRoots.contains { isURL(trackURL, inside: $0) }
+                    if isInternal {
+                        guard Self.isAbsentWithoutPlaceholder(track.path),
+                              ICloudDeletionMonitor.shared.isListedByICloud(track.path) != true else {
+                            RemovalConfirmationGuard.forget([track.stableId])
+                            continue
+                        }
+                    }
+
                     do {
+                        // Give a newly-indexed copy a chance to inherit
+                        // favourites and playlist entries before deleting, just
+                        // like scan reconciliation and ICloudDeletionMonitor do.
+                        if isInternal {
+                            let relocationResult = try databaseManager.preserveReferencesForAuthoritativelyMissingTrack(
+                                track,
+                                within: internalRoots
+                            )
+                            if case .ambiguous = relocationResult {
+                                print("🧹 🛡️ Preserving ambiguously relocated track: \(track.title)")
+                                continue
+                            }
+                        }
+
                         print("🧹 Auto-cleaning database entry for non-existent file: \(URL(fileURLWithPath: track.path).lastPathComponent)")
                         print("🧹 Auto-removing track from database: \(track.title)")
                         // Use the ID stored with the row. Re-hashing the
                         // filename was incompatible with path-based IDs and
                         // silently left deleted tracks in previous builds.
                         try await databaseManager.deleteTrack(byStableId: track.stableId)
-                        RemovalConfirmationGuard.forget([track.stableId])
+                        removedIds.append(track.stableId)
 
                         // Delete cached artwork for this track
                         await deleteArtworkCache(for: track.stableId)
@@ -547,9 +584,13 @@ class FileCleanupManager: ObservableObject {
                         print("🧹 Error auto-cleaning file \(track.path): \(error)")
                     }
                 }
-                
+
+                RemovalConfirmationGuard.forget(removedIds)
+
                 // Notify UI (and Spotlight/Siri) since we made database changes
-                notifyTracksRemoved()
+                if !removedIds.isEmpty {
+                    notifyTracksRemoved()
+                }
             }
             
             print("🧹 No additional cleanup needed")
@@ -613,6 +654,27 @@ class FileCleanupManager: ObservableObject {
     /// while the app was open otherwise kept every song as a ghost - or as a
     /// duplicate of the moved copy - for good. They still go through the
     /// guard like any other row.
+    /// Drops iCloud tracks that iCloud's live metadata query still lists
+    /// (evicted, mid-sync, or transitioning) and forgets any stale
+    /// `RemovalConfirmationGuard` observation for them so scan reconciliation
+    /// and orphan cleanup never delete songs iCloud still owns.
+    private func withholdingICloudListedTracks(_ tracks: [Track]) -> (kept: [Track], listedIds: Set<String>) {
+        guard !tracks.isEmpty else { return (tracks, []) }
+        var listedIds: Set<String> = []
+        let kept = tracks.filter { track in
+            if ICloudDeletionMonitor.shared.isListedByICloud(track.path) == true {
+                listedIds.insert(track.stableId)
+                return false
+            }
+            return true
+        }
+        if !listedIds.isEmpty {
+            print("🧹 🛡️ Keeping \(listedIds.count) track(s) still listed by iCloud metadata")
+            RemovalConfirmationGuard.forget(Array(listedIds))
+        }
+        return (kept, listedIds)
+    }
+
     private func withholdingMassICloudAbsence(_ tracks: [Track]) -> [Track] {
         guard let iCloudRoot = stateManager.getMusicFolderURL() else { return tracks }
         let iCloudAbsent = tracks.filter { isURL(URL(fileURLWithPath: $0.path), inside: iCloudRoot) }
@@ -1029,23 +1091,39 @@ class FileCleanupManager: ObservableObject {
             }
 
             var syncing: [String] = []
+            var reappeared: [String] = []
+            var unconfirmed: [String] = []
             let missing = stableIds.compactMap { stableId -> Track? in
                 guard let track = try? databaseManager.getTrack(byStableId: stableId) else { return nil }
                 let path = DatabaseManager.canonicalPath(track.path)
                 // Under a former location now (the folder moved): that is
                 // reconcileFormerLinkedFolderPath's to judge.
                 guard path.hasPrefix(rootPath + "/") else { return nil }
-                guard !fileManager.fileExists(atPath: path) else { return nil }
+                if fileManager.fileExists(atPath: path) {
+                    reappeared.append(stableId)
+                    return nil
+                }
                 if LinkedFolderAbsence.mayStillBeSyncing(path, within: rootPath) {
                     syncing.append(stableId)
                     return nil
                 }
-                guard databaseManager.isPathConfirmedMissing(path, within: [root]) else { return nil }
+                guard databaseManager.isPathConfirmedMissing(path, within: [root]) else {
+                    unconfirmed.append(stableId)
+                    return nil
+                }
                 return track
+            }
+            if !reappeared.isEmpty {
+                print("🔗 🛡️ \(reappeared.count) linked song(s) reappeared - forgetting pending removals")
+                RemovalConfirmationGuard.forget(reappeared)
+                RemovalConfirmationGuard.noteReappearance()
             }
             if !syncing.isEmpty {
                 print("🔗 🛡️ \(syncing.count) linked song(s) may still be syncing from iCloud - keeping them")
                 RemovalConfirmationGuard.forget(syncing)
+            }
+            if !unconfirmed.isEmpty {
+                RemovalConfirmationGuard.forget(unconfirmed)
             }
             return .missing(missing, root: root)
         }.value

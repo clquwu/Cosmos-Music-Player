@@ -884,10 +884,61 @@ enum SelfTests {
         let stored = try? await DatabaseManager.shared.getEQSettings()
         _ = await waitUntil(3) {
             guard let stored else { return true }
-            return eq.isEnabled == stored.isEnabled && (stored.activePresetId == nil || eq.currentPreset?.id == stored.activePresetId)
+            return eq.isEnabled == stored.isEnabled
+                && (stored.activePresetId == nil || eq.currentPreset?.id == stored.activePresetId)
+                && eq.reverbEnabled == stored.reverbEnabled
+                && eq.reverbPreset == stored.reverbPreset
         }
-        let original = (enabled: eq.isEnabled, preset: eq.currentPreset, gain: eq.globalGain)
-        info("dsdeq.eq-before", "enabled=\(original.enabled) preset=\(original.preset?.name ?? "none")(\(original.preset?.id.map { "\($0)" } ?? "-")) gain=\(original.gain) stored.enabled=\(stored?.isEnabled.description ?? "nil") stored.preset=\(stored?.activePresetId.map { "\($0)" } ?? "nil") presets=\(eq.availablePresets.count)")
+        let original = (
+            enabled: eq.isEnabled,
+            preset: eq.currentPreset,
+            gain: eq.globalGain,
+            reverbEnabled: eq.reverbEnabled,
+            reverbPreset: eq.reverbPreset,
+            reverbWetDryMix: eq.reverbWetDryMix,
+            autoSwitchByDevice: eq.autoSwitchByDevice
+        )
+        info("dsdeq.eq-before", "enabled=\(original.enabled) preset=\(original.preset?.name ?? "none")(\(original.preset?.id.map { "\($0)" } ?? "-")) gain=\(original.gain) reverb=\(original.reverbEnabled)(\(original.reverbPreset.rawValue)@\(original.reverbWetDryMix)%) autoSwitch=\(original.autoSwitchByDevice) stored.enabled=\(stored?.isEnabled.description ?? "nil") stored.preset=\(stored?.activePresetId.map { "\($0)" } ?? "nil") presets=\(eq.availablePresets.count)")
+
+        // Pause auto-switch during manual toggle testing so route changes don't race the assertions.
+        if eq.autoSwitchByDevice { eq.autoSwitchByDevice = false }
+
+        // Verify per-device EQ matching precedence (pure logic, works with disconnected/pre-added devices).
+        do {
+            let now: Int64 = 1_700_000_000
+            let genericBT = EQAudioDevice(
+                id: 1, deviceKey: "port:bluetooth_a2dp", name: "Bluetooth Audio",
+                portKind: .bluetoothA2DP, matchScope: .portType, portUID: nil,
+                isCustom: false, lastConnectedAt: nil, createdAt: now, updatedAt: now
+            )
+            let preAddedAirPods = EQAudioDevice(
+                id: 2, deviceKey: "device:other:airpods pro", name: "AirPods Pro",
+                portKind: .other, matchScope: .specificDevice, portUID: nil,
+                isCustom: true, lastConnectedAt: nil, createdAt: now, updatedAt: now
+            )
+            let uidDevice = EQAudioDevice(
+                id: 3, deviceKey: "device:bluetooth_a2dp:sony xm5", name: "Sony XM5",
+                portKind: .bluetoothA2DP, matchScope: .specificDevice, portUID: "AA:BB:CC-tacl",
+                isCustom: false, lastConnectedAt: now, createdAt: now, updatedAt: now
+            )
+            let profiles = [
+                EQDeviceProfile(id: 10, deviceId: 1, isEnabled: true, eqEnabled: true, presetId: 101, globalGain: 0, reverbEnabled: false, reverbPreset: .mediumRoom, reverbWetDryMix: 25, createdAt: now, updatedAt: now),
+                EQDeviceProfile(id: 11, deviceId: 2, isEnabled: true, eqEnabled: true, presetId: 102, globalGain: -2, reverbEnabled: true, reverbPreset: .smallRoom, reverbWetDryMix: 20, createdAt: now, updatedAt: now),
+                EQDeviceProfile(id: 12, deviceId: 3, isEnabled: true, eqEnabled: true, presetId: 103, globalGain: -3, reverbEnabled: false, reverbPreset: .mediumHall, reverbWetDryMix: 30, createdAt: now, updatedAt: now)
+            ]
+            let devices = [genericBT, preAddedAirPods, uidDevice]
+
+            let airPodsOut = ConnectedAudioOutput(uid: "11:22:33-tacl", name: "  airpods pro ", portKind: .bluetoothA2DP, rawPortType: "BluetoothA2DPOutput")
+            let uidRenamedOut = ConnectedAudioOutput(uid: "AA:BB:CC-tacl", name: "Renamed XM5", portKind: .bluetoothA2DP, rawPortType: "BluetoothA2DPOutput")
+            let unknownLEOut = ConnectedAudioOutput(uid: "99:88:77", name: "Unknown LE Buds", portKind: .bluetoothLE, rawPortType: "BluetoothLE")
+            let hfpOut = ConnectedAudioOutput(uid: "55:44:33", name: "Car HandsFree", portKind: .bluetoothHFP, rawPortType: "BluetoothHFP")
+
+            let m1 = EQManager.matchDeviceAndProfile(for: airPodsOut, devices: devices, profiles: profiles)?.1.presetId == 102
+            let m2 = EQManager.matchDeviceAndProfile(for: uidRenamedOut, devices: devices, profiles: profiles)?.1.presetId == 103
+            let m3 = EQManager.matchDeviceAndProfile(for: unknownLEOut, devices: devices, profiles: profiles)?.1.presetId == 101
+            let m4 = EQManager.matchDeviceAndProfile(for: hfpOut, devices: devices, profiles: profiles) == nil
+            report("dsdeq.device-matching", m1 && m2 && m3 && m4, "preAdded=\(m1) uid=\(m2) bleFallback=\(m3) hfpIgnored=\(m4)")
+        }
 
         // EQ on without a preset is a bypass; borrow one for the "on" runs.
         var onPreset = original.preset
@@ -927,6 +978,7 @@ enum SelfTests {
         func setEQ(on: Bool) {
             if on, let onPreset, eq.currentPreset?.id != onPreset.id { eq.currentPreset = onPreset }
             if eq.isEnabled != on { eq.isEnabled = on }
+            if eq.reverbEnabled != on { eq.reverbEnabled = on }
         }
 
         for pick in picks {
@@ -955,23 +1007,36 @@ enum SelfTests {
             }
         }
 
-        // Put the user's EQ back exactly.
+        // Put the user's EQ & Reverb back exactly.
         if eq.currentPreset?.id != original.preset?.id { eq.currentPreset = original.preset }
         if eq.isEnabled != original.enabled { eq.isEnabled = original.enabled }
         if abs(eq.globalGain - original.gain) > 0.001 { eq.globalGain = original.gain }
+        if eq.reverbEnabled != original.reverbEnabled { eq.reverbEnabled = original.reverbEnabled }
+        if eq.reverbPreset != original.reverbPreset { eq.reverbPreset = original.reverbPreset }
+        if abs(eq.reverbWetDryMix - original.reverbWetDryMix) > 0.001 { eq.reverbWetDryMix = original.reverbWetDryMix }
+        if eq.autoSwitchByDevice != original.autoSwitchByDevice { eq.autoSwitchByDevice = original.autoSwitchByDevice }
         try? await Task.sleep(for: .seconds(1.5))
         let after = try? await DatabaseManager.shared.getEQSettings()
-        let liveMatches = eq.isEnabled == original.enabled && eq.currentPreset?.id == original.preset?.id
+        let liveMatches = eq.isEnabled == original.enabled
+            && eq.currentPreset?.id == original.preset?.id
+            && eq.reverbEnabled == original.reverbEnabled
+            && eq.reverbPreset == original.reverbPreset
+            && abs(eq.reverbWetDryMix - original.reverbWetDryMix) < 0.001
+            && eq.autoSwitchByDevice == original.autoSwitchByDevice
         var storedMatches = true
         if let stored {
             let sameEnabled = after?.isEnabled == stored.isEnabled
             let samePreset = after?.activePresetId == stored.activePresetId
             let sameGain = abs((after?.globalGain ?? 0) - stored.globalGain) < 0.001
-            storedMatches = sameEnabled && samePreset && sameGain
+            let sameReverbEnabled = after?.reverbEnabled == stored.reverbEnabled
+            let sameReverbPreset = after?.reverbPreset == stored.reverbPreset
+            let sameReverbMix = abs((after?.reverbWetDryMix ?? 0) - stored.reverbWetDryMix) < 0.001
+            let sameAutoSwitch = after?.autoSwitchByDevice == stored.autoSwitchByDevice
+            storedMatches = sameEnabled && samePreset && sameGain && sameReverbEnabled && sameReverbPreset && sameReverbMix && sameAutoSwitch
         }
         let matches = liveMatches && storedMatches
         report("dsdeq.eq-restored", matches,
-               "now enabled=\(eq.isEnabled) preset=\(eq.currentPreset?.id.map { "\($0)" } ?? "none") stored.enabled=\(after?.isEnabled.description ?? "nil") stored.preset=\(after?.activePresetId.map { "\($0)" } ?? "nil")")
+               "now enabled=\(eq.isEnabled) preset=\(eq.currentPreset?.id.map { "\($0)" } ?? "none") reverb=\(eq.reverbEnabled)(\(eq.reverbPreset.rawValue)@\(eq.reverbWetDryMix)%) stored.enabled=\(after?.isEnabled.description ?? "nil") stored.preset=\(after?.activePresetId.map { "\($0)" } ?? "nil")")
     }
 
     // MARK: - Stop timing (plays a few seconds per song)
@@ -1178,7 +1243,7 @@ private struct UserStateSnapshot {
             "logLast": (events.last?["id"] as? String).map { String($0.prefix(12)) } ?? "none",
             "logBytes": "\(logData?.count ?? -1)",
             "recents": recents.prefix(3).map { String($0.prefix(8)) }.joined(separator: "|"),
-            "eq": "enabled=\(eq.isEnabled),preset=\(eq.currentPreset?.id.map { "\($0)" } ?? "none")"
+            "eq": "enabled=\(eq.isEnabled),preset=\(eq.currentPreset?.id.map { "\($0)" } ?? "none"),reverb=\(eq.reverbEnabled):\(eq.reverbPreset.rawValue):\(Int(eq.reverbWetDryMix.rounded())),autoSwitch=\(eq.autoSwitchByDevice)"
         ]
     }
 

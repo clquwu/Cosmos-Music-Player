@@ -15,6 +15,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Returns YES if successful, NO if an exception was caught
 + (BOOL)tryCatch:(void(^)(void))tryBlock error:(NSError *_Nullable __autoreleasing *_Nullable)error;
 
+/// Guards `-[AVAudioEngine connect:to:format:]` when the target is an
+/// `AVAudioOutputNode` so transient invalid hardware formats during iOS route
+/// changes cannot throw an uncaught NSException out of SFBAudioEngine's
+/// `noexcept handleAudioEngineConfigurationChange`.
++ (void)installAudioEngineOutputConnectGuard;
+
 @end
 
 NS_ASSUME_NONNULL_END

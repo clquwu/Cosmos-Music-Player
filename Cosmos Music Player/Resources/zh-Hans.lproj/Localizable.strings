@@ -438,6 +438,10 @@
 "queue_full_list_from_search_description" = "播放搜索到的歌曲时，将其所在的整个列表加入播放队列，而不仅是搜索结果。";
 "split_artists_on_comma" = "按逗号拆分艺人";
 "split_artists_on_comma_description" = "将艺人标签中的“A, B”视为两位艺人。默认关闭，因为逗号也会出现在真实名称中，例如“Earth, Wind & Fire”。";
+"fetch_artist_info" = "下载艺人信息";
+"fetch_artist_info_description" = "自动从在线来源获取艺人照片和简介。关闭后，将改用你自己的专辑封面。";
+"show_mixes" = "混音";
+"show_mixes_description" = "根据你的资料库和收听记录自动生成“为你推荐”、“重温”、“歌曲合辑”和“歌单混音”。";
 
 /* 其他界面本地化 */
 "playlist_cover" = "播放列表封面";
@@ -885,10 +889,72 @@
 "playlist_import_unreadable" = "无法读取该文件。";
 "playlist_import_empty" = "此播放列表中没有任何歌曲。";
 "playlist_importing" = "正在导入播放列表…";
-"library_add_row_subtitle" = "歌曲、文件夹或 M3U 播放列表";
+"library_add_row_subtitle" = "文件、文件夹或播放列表";
 "settings_playback" = "播放";
 "settings_siri_history" = "Siri 与历史记录";
 "settings_appearance_detail" = "主题、颜色、背景";
 "settings_playback_detail" = "均衡器、音量、DSD、播放器按钮";
-"settings_library_detail" = "文件夹、扫描、显示内容";
+"settings_library_detail" = "文件夹、扫描、混音、显示内容";
 "settings_siri_history_detail" = "语音控制、收听记录";
+
+"lyrics_source_format" = "来源：%@";
+"lyrics_sources" = "歌词来源";
+"lyrics_sources_priority" = "在线来源";
+"lyrics_sources_footer" = "歌曲内嵌歌词与同目录的 .lrc 文件始终优先使用。在线来源按此顺序查询，优先采用滚动歌词。";
+"lyrics_sources_reset_order" = "恢复默认顺序";
+"lyrics_clear_cache" = "清除歌词缓存";
+"lyrics_clear_cache_confirm" = "清除缓存";
+"lyrics_clear_cache_message" = "已保存的歌词将被清除，并在下次查看时重新获取。";
+"lyrics_clear_cache_footer" = "如果希望已缓存的歌曲按新的来源顺序重新获取，可在此清除缓存。";
+"lyrics_source_desc_lrclib" = "开放社区同步与纯文本歌词库";
+"lyrics_source_desc_lyricsplus" = "整合多曲库的逐字与逐行歌词";
+"lyrics_source_desc_lrcred" = "逐字增强型 LRC 歌词库";
+"lyrics_source_desc_unison" = "Better Lyrics 社区时间轴歌词";
+"lyrics_source_desc_netease" = "覆盖广泛的国际与亚洲曲库";
+"lyrics_source_desc_qqmusic" = "覆盖广泛的国际与亚洲曲库";
+"lyrics_source_desc_kugou" = "同步歌词备用曲库";
+"playback_speed" = "播放速度";
+"show_playback_speed_button" = "显示播放速度按钮";
+"playback_speed_normal" = "正常";
+"playback_speed_reset" = "重置";
+"playback_speed_slower" = "减速";
+"playback_speed_faster" = "加速";
+"playback_speed_spoken_format" = "%@ 倍";
+"playback_speed_unavailable" = "此曲目始终以正常速度播放：通过 DoP 发送到 DAC 的 DSD 和环绕声无法更改速度。";
+
+
+/* Storage & Cache */
+"storage_and_cache" = "存储与缓存";
+"settings_storage_detail" = "封面、艺人信息与歌词缓存";
+"total_cached_data" = "缓存总占用";
+"cache_categories" = "缓存内容";
+"cache_artwork" = "专辑封面";
+"cache_artwork_desc" = "已提取的封面，需要时会从音频文件重新读取";
+"cache_artist_photos" = "艺人头像";
+"cache_artist_photos_desc" = "已下载的艺人图片";
+"cache_artist_metadata" = "艺人信息与简介";
+"cache_artist_metadata_desc" = "已缓存的在线艺人资料";
+"cache_lyrics" = "歌词缓存";
+"cache_lyrics_desc" = "已保存的歌词及自定义时间偏移";
+"cache_network_temp" = "网络与临时文件";
+"cache_network_temp_desc" = "HTTP 缓存与临时导出文件";
+"clear_all_caches" = "清除所有缓存";
+"clear_all_caches_message" = "将清除已缓存的封面、艺人头像、艺人资料、歌词和临时文件。您的音频文件、播放列表、喜欢的歌曲和设置不会受到影响。";
+"cache_safety_footer" = "清除缓存可释放存储空间，不会影响您的音频文件、播放列表、喜欢的歌曲、自定义封面或设置。";
+
+/* Remove from Library */
+"remove" = "移除";
+"remove_from_library" = "从媒体库移除";
+"remove_from_library_confirmation" = "要将“%@”从媒体库中移除吗？音频源文件将保留在设备上。";
+"remove_files_from_library_confirmation_message" = "要将这 %d 首歌曲从媒体库中移除吗？音频源文件将保留在设备上。";
+
+/* Cosmos Air */
+"interface_style" = "界面风格";
+"style_expressive" = "绚丽";
+"style_clean" = "简洁";
+"player_bg_halo" = "光晕";
+"air_pinned" = "已置顶";
+"air_collections" = "收藏集";
+"queue_position" = "第 %d 首，共 %d 首";
+"expand_panel" = "展开";
+"collapse_panel" = "收起";

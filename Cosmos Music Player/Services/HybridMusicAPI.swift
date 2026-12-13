@@ -249,6 +249,15 @@ class HybridMusicAPIService: ObservableObject, @unchecked Sendable {
     /// rebuilt. 1 = Spotify/Discogs only; 2 = MusicBrainz + Wikipedia.
     static let infoVersion = 2
 
+    /// Whether Cosmos automatically downloads artist photos and biographies.
+    /// On by default; stored on its own key so views can observe it with
+    /// `@AppStorage` without decoding `DeleteSettings` on every row.
+    static let fetchArtistInfoKey = "cosmos.fetchArtistInfo"
+
+    static var isFetchArtistInfoEnabled: Bool {
+        UserDefaults.standard.object(forKey: fetchArtistInfoKey) as? Bool ?? true
+    }
+
     private let discogsAPI: DiscogsAPIService
 
     /// Spotify answers 403 to every request while the account that owns the
@@ -310,6 +319,7 @@ class HybridMusicAPIService: ObservableObject, @unchecked Sendable {
     /// The artist page's information. `albumHints` are the library's album
     /// titles by this artist; they pick the right one of several namesakes.
     func searchArtist(name: String, albumHints: [String] = []) async throws -> UnifiedArtist? {
+        guard Self.isFetchArtistInfoEnabled else { return nil }
         print("🎵 Hybrid: Searching for artist: \(name)")
 
         let cachedArtist = getCachedArtist(name: name)
@@ -493,6 +503,7 @@ class HybridMusicAPIService: ObservableObject, @unchecked Sendable {
     /// `userInitiated` is true for a page the listener opened; background
     /// prefetching passes false and is then limited by `LocalModelBudget`.
     func refineWithOnDeviceModel(name: String, artist: UnifiedArtist, albumHints: [String], userInitiated: Bool) async -> UnifiedArtist? {
+        guard Self.isFetchArtistInfoEnabled else { return nil }
         #if canImport(FoundationModels)
         guard #available(iOS 26.0, *) else { return nil }
         let language = WikipediaAPI.preferredLanguages.first ?? "en"
@@ -932,6 +943,26 @@ class HybridMusicAPIService: ObservableObject, @unchecked Sendable {
                 print("🗑️ Hybrid: Removed \(removed) expired cache file(s)")
             }
         }.value
+    }
+
+    /// Clears all cached artist metadata from memory and disk (issue #133).
+    /// User "Wrong artist?" corrections in UserDefaults are preserved.
+    func clearAllCache() async {
+        cache.removeAllObjects()
+        unknownLock.withLock {
+            unknownNames.removeAll()
+        }
+
+        let directory = cacheDirectory
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for fileURL in files {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }.value
+        print("🗑️ Hybrid: Cleared all artist metadata cache")
     }
 }
 

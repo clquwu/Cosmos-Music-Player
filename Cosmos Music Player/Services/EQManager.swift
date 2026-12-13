@@ -17,12 +17,64 @@ extension Double {
     }
 }
 
+extension ReverbPreset {
+    var avPreset: AVAudioUnitReverbPreset {
+        switch self {
+        case .smallRoom: return .smallRoom
+        case .mediumRoom: return .mediumRoom
+        case .largeRoom: return .largeRoom
+        case .largeRoom2: return .largeRoom2
+        case .mediumChamber: return .mediumChamber
+        case .largeChamber: return .largeChamber
+        case .plate: return .plate
+        case .mediumHall: return .mediumHall
+        case .mediumHall2: return .mediumHall2
+        case .mediumHall3: return .mediumHall3
+        case .largeHall: return .largeHall
+        case .largeHall2: return .largeHall2
+        case .cathedral: return .cathedral
+        }
+    }
+}
+
+extension AudioOutputPortKind {
+    init(avPort: AVAudioSession.Port) {
+        switch avPort {
+        case .builtInSpeaker:
+            self = .builtInSpeaker
+        case .builtInReceiver:
+            self = .builtInReceiver
+        case .headphones:
+            self = .headphones
+        case .bluetoothA2DP:
+            self = .bluetoothA2DP
+        case .bluetoothLE:
+            self = .bluetoothLE
+        case .bluetoothHFP:
+            self = .bluetoothHFP
+        case .usbAudio:
+            self = .usbAudio
+        case .carAudio:
+            self = .carAudio
+        case .airPlay:
+            self = .airPlay
+        case .lineOut:
+            self = .lineOut
+        case .HDMI:
+            self = .hdmi
+        default:
+            self = .other
+        }
+    }
+}
+
 @MainActor
 class EQManager: ObservableObject {
     static let shared = EQManager()
 
     @Published var isEnabled: Bool = false {
         didSet {
+            guard !isLoadingSettings else { return }
             if isEnabled != oldValue {
                 applyEQSettings()
                 saveSettings()
@@ -32,6 +84,7 @@ class EQManager: ObservableObject {
 
     @Published var currentPreset: EQPreset? {
         didSet {
+            guard !isLoadingSettings else { return }
             if currentPreset?.id != oldValue?.id {
                 applyEQSettings()
                 saveSettings()
@@ -41,6 +94,7 @@ class EQManager: ObservableObject {
 
     @Published var globalGain: Double = 0.0 {
         didSet {
+            guard !isLoadingSettings else { return }
             if abs(globalGain - oldValue) > 0.01 {
                 applyGlobalGain()
                 saveSettings()
@@ -48,7 +102,110 @@ class EQManager: ObservableObject {
         }
     }
 
+    /// Independent toggle for the reverb effect so it can be used with or without Graphic EQ.
+    @Published var reverbEnabled: Bool = false {
+        didSet {
+            guard !isLoadingSettings else { return }
+            if reverbEnabled != oldValue {
+                applyReverbSettings()
+                saveSettings()
+            }
+        }
+    }
+
+    /// Acoustic room/hall preset applied to `AVAudioUnitReverb`.
+    @Published var reverbPreset: ReverbPreset = .defaultPreset {
+        didSet {
+            guard !isLoadingSettings else { return }
+            if reverbPreset != oldValue {
+                applyReverbSettings(forceReloadPreset: true)
+                saveSettings()
+            }
+        }
+    }
+
+    /// Reverb wet/dry balance in percentage (`0...100`, where `0` is fully dry and `100` is fully wet).
+    @Published var reverbWetDryMix: Double = ReverbPreset.defaultWetDryMix {
+        didSet {
+            let clamped = Self.clampedWetDryMix(reverbWetDryMix)
+            if clamped != reverbWetDryMix {
+                reverbWetDryMix = clamped
+                return
+            }
+            guard !isLoadingSettings else { return }
+            if abs(reverbWetDryMix - oldValue) > 0.01 {
+                applyReverbSettings()
+                saveSettings()
+            }
+        }
+    }
+
     @Published var availablePresets: [EQPreset] = []
+
+    // MARK: - Per-Device Auto-Switching Published State
+
+    /// Master toggle: when enabled, EQ & Reverb automatically switch whenever
+    /// a matching audio output device connects (and restore fallback settings on unmapped outputs).
+    @Published var autoSwitchByDevice: Bool = false {
+        didSet {
+            guard !isLoadingSettings else { return }
+            if autoSwitchByDevice != oldValue {
+                if autoSwitchByDevice {
+                    evaluateAutoSwitchForCurrentOutput(forceApply: true)
+                } else {
+                    activeMatchedDevice = nil
+                    activeDeviceProfile = nil
+                    fallbackProfile = nil
+                }
+                saveSettings()
+            }
+        }
+    }
+
+    /// Live active audio output reported by `AVAudioSession`.
+    @Published private(set) var connectedOutput: ConnectedAudioOutput?
+
+    /// All known audio output devices (previously connected hardware, manually pre-added devices,
+    /// and standard output categories) selectable even when not currently connected.
+    @Published private(set) var knownDevices: [EQAudioDevice] = []
+
+    /// Saved per-device EQ & Reverb rules.
+    @Published private(set) var deviceProfiles: [EQDeviceProfile] = []
+
+    /// The device entry whose rule is currently applied via auto-switch, if any.
+    @Published private(set) var activeMatchedDevice: EQAudioDevice?
+
+    /// The active per-device profile currently applied via auto-switch, if any.
+    @Published private(set) var activeDeviceProfile: EQDeviceProfile?
+
+    /// Specific named devices (remembered from past connections or manually pre-added).
+    var specificDevices: [EQAudioDevice] {
+        knownDevices.filter { $0.matchScope == .specificDevice }
+    }
+
+    /// Standard built-in / generic output categories selectable before any device is connected.
+    var standardOutputCategories: [EQAudioDevice] {
+        knownDevices.filter { $0.matchScope == .portType }
+    }
+
+    /// True when a per-device profile is active and the user has tweaked EQ/Reverb
+    /// away from that device's saved settings.
+    var hasUnsavedActiveDeviceChanges: Bool {
+        guard let activeDeviceProfile else { return false }
+        let live = currentProfileSnapshot()
+        let saved = activeDeviceProfile.snapshot
+        return live.eqEnabled != saved.eqEnabled
+            || live.presetId != saved.presetId
+            || abs(live.globalGain - saved.globalGain) > 0.05
+            || live.reverbEnabled != saved.reverbEnabled
+            || live.reverbPreset != saved.reverbPreset
+            || abs(live.reverbWetDryMix - saved.reverbWetDryMix) > 0.5
+    }
+
+    /// True when either the graphic EQ or reverb effect needs processing in the audio graph.
+    var hasActiveEffects: Bool {
+        isEnabled || reverbEnabled
+    }
 
     // Runtime EQ data used by both AVAudioEngine and SFBAudioEngine backends
     private var eqFrequencies: [Double] = []
@@ -63,6 +220,15 @@ class EQManager: ObservableObject {
     let databaseManager = DatabaseManager.shared
     private var audioEngine: AVAudioEngine?
     private var eqNode: AVAudioUnitEQ?
+    private var reverbNode: AVAudioUnitReverb?
+    private var appliedReverbPreset: ReverbPreset?
+
+    private var isLoadingSettings = false
+    private var fallbackProfile: EQProfileSnapshot?
+    private nonisolated(unsafe) var routeChangeObserver: NSObjectProtocol?
+    private var hasCompletedInitialLoad = false
+    private var latestSettingsToSave: EQSettings?
+    private var saveSettingsTask: Task<Void, Never>?
 
     /// Where the live node sits in the native graph, remembered so a rebuilt
     /// node can be put back exactly where the old one was.
@@ -81,20 +247,55 @@ class EQManager: ObservableObject {
     private static let maxSafeBands = 16
 
     private init() {
-        loadSettings()
-        loadPresets()
+        startObservingAudioRoutes()
+        loadInitialState()
+    }
+
+    deinit {
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
     }
 
     // MARK: - Audio Engine Integration
 
+    nonisolated static func clampedWetDryMix(_ value: Double) -> Double {
+        guard value.isFinite else { return ReverbPreset.defaultWetDryMix }
+        return min(max(value, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
+    }
+
+    /// `AVAudioUnitReverb` (AUReverb2) supports mono and stereo inputs only.
+    /// Multi-channel (>2ch) tracks bypass the reverb node to avoid graph connection exceptions.
+    nonisolated static func formatSupportsReverb(_ format: AVAudioFormat?) -> Bool {
+        guard let format else { return true }
+        return format.channelCount == 1 || format.channelCount == 2
+    }
+
+    /// Output format to use when connecting `AVAudioUnitReverb` downstream.
+    /// Mono inputs expand to stereo through AUReverb2 so downstream connections stay stereo.
+    nonisolated static func reverbOutputFormat(for inputFormat: AVAudioFormat?) -> AVAudioFormat? {
+        guard let inputFormat else { return nil }
+        if inputFormat.channelCount == 1 {
+            return AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 2)
+        }
+        return inputFormat
+    }
+
     func setAudioEngine(_ engine: AVAudioEngine?) {
         audioEngine = engine
-        // The old node belonged to the old engine; its recorded insertion
+        // The old nodes belonged to the old engine; their recorded insertion
         // points are meaningless against a replacement graph.
         eqGraphInputNode = nil
         eqGraphOutputNode = nil
         eqGraphFormat = nil
+        if engine == nil {
+            eqNode = nil
+            reverbNode = nil
+            appliedReverbPreset = nil
+            return
+        }
         setupEQNode()
+        setupReverbNode()
     }
 
     /// How many bands the node should have for the preset currently loaded.
@@ -139,6 +340,9 @@ class EQManager: ObservableObject {
         let format = eqGraphFormat
 
         setupEQNode()
+        if reverbNode == nil || !(audioEngine?.attachedNodes.contains(where: { $0 === reverbNode }) ?? false) {
+            setupReverbNode()
+        }
 
         // setupEQNode() only attaches. Without this the graph is left with the
         // player node wired to nothing and playback goes silent.
@@ -230,6 +434,31 @@ class EQManager: ObservableObject {
         }
     }
 
+    private func setupReverbNode() {
+        guard let audioEngine = audioEngine else { return }
+
+        if let previousReverb = reverbNode {
+            if audioEngine.attachedNodes.contains(previousReverb) {
+                audioEngine.disconnectNodeOutput(previousReverb)
+                audioEngine.disconnectNodeInput(previousReverb)
+                audioEngine.detach(previousReverb)
+            }
+            reverbNode = nil
+            appliedReverbPreset = nil
+        }
+
+        let node = AVAudioUnitReverb()
+        node.loadFactoryPreset(reverbPreset.avPreset)
+        node.wetDryMix = Float(reverbWetDryMix)
+        node.bypass = !reverbEnabled
+
+        audioEngine.attach(node)
+        reverbNode = node
+        appliedReverbPreset = reverbPreset
+
+        print("✅ Reverb node created (enabled=\(reverbEnabled), preset=\(reverbPreset.rawValue), wetDryMix=\(reverbWetDryMix)%)")
+    }
+
     func insertEQIntoAudioGraph(between inputNode: AVAudioNode, and outputNode: AVAudioNode, format: AVAudioFormat?) {
         guard let audioEngine = audioEngine, let eqNode = eqNode else { return }
 
@@ -240,19 +469,53 @@ class EQManager: ObservableObject {
         eqGraphOutputNode = outputNode
         eqGraphFormat = format
 
-        // Disconnect existing connection
+        // Disconnect existing connections cleanly before rebuilding the chain.
         audioEngine.disconnectNodeInput(outputNode)
+        audioEngine.disconnectNodeInput(eqNode)
+        audioEngine.disconnectNodeOutput(eqNode)
+        if let reverbNode, audioEngine.attachedNodes.contains(reverbNode) {
+            audioEngine.disconnectNodeInput(reverbNode)
+            audioEngine.disconnectNodeOutput(reverbNode)
+        }
 
-        // Connect: input -> EQ -> output
+        // Connect: input -> EQ
         audioEngine.connect(inputNode, to: eqNode, format: format)
-        audioEngine.connect(eqNode, to: outputNode, format: format)
 
+        // Connect: EQ -> Reverb -> output when supported, falling back to EQ -> output
+        if let reverbNode,
+           audioEngine.attachedNodes.contains(reverbNode),
+           Self.formatSupportsReverb(format) {
+            let reverbOutFormat = Self.reverbOutputFormat(for: format)
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    audioEngine.connect(eqNode, to: reverbNode, format: format)
+                    audioEngine.connect(reverbNode, to: outputNode, format: reverbOutFormat)
+                }
+                print("✅ EQ + Reverb nodes inserted between \(inputNode) and \(outputNode)")
+                return
+            } catch {
+                print("⚠️ Reverb graph connection failed (\(error.localizedDescription)) - falling back to EQ only")
+                try? ObjCExceptionCatcher.tryCatch {
+                    audioEngine.disconnectNodeInput(reverbNode)
+                    audioEngine.disconnectNodeOutput(reverbNode)
+                    audioEngine.disconnectNodeOutput(eqNode)
+                    audioEngine.disconnectNodeInput(outputNode)
+                }
+            }
+        }
+
+        // Fallback / multi-channel path: input -> EQ -> output
+        audioEngine.connect(eqNode, to: outputNode, format: format)
         print("✅ EQ node inserted between \(inputNode) and \(outputNode)")
     }
 
     // Expose this for PlayerEngine to use when reconfiguring
     var currentEQNode: AVAudioUnitEQ? {
         return eqNode
+    }
+
+    var currentReverbNode: AVAudioUnitReverb? {
+        return reverbNode
     }
 
     private func configureEQBands() {
@@ -327,31 +590,46 @@ class EQManager: ObservableObject {
 
     private func applyEQSettings() {
         let eqNode = self.eqNode
-        
-        if !isEnabled || currentPreset == nil {
+
+        if !isEnabled {
             eqNode?.bands.forEach { $0.bypass = true }
             eqNode?.globalGain = 0.0
-            
+
             SFBAudioEngineManager.shared.updateEQSettings()
             print("🚫 EQ disabled - all bands bypassed")
             return
         }
-        
+
         guard let preset = currentPreset else {
+            // EQ is enabled without a preset: keep bands bypassed and clear any
+            // previously loaded preset curve, but preserve Global Gain (issues #131, #137).
+            eqFrequencies = []
+            eqGains = []
+            eqBandwidths = []
+            eqNode?.bands.forEach { $0.bypass = true }
+            eqNode?.globalGain = Float(globalGain)
+
             SFBAudioEngineManager.shared.updateEQSettings()
+            print("🎛️ EQ enabled without preset - bands bypassed, globalGain=\(globalGain)dB")
             return
         }
-        
+
+        // Apply Global Gain immediately so a slow or failing band fetch at
+        // launch never leaves the preamp stuck at 0 dB.
+        eqNode?.globalGain = Float(globalGain)
+
         Task {
             do {
                 let bands = try await loadBands(for: preset)
                 let sortedBands = bands.sorted { $0.bandIndex < $1.bandIndex }
-                
+
                 await MainActor.run {
+                    guard self.isEnabled, self.currentPreset?.id == preset.id else { return }
+
                     let newFrequencies = sortedBands.map { $0.frequency }
                     let newGains = sortedBands.map { $0.gain }
                     let newBandwidths = sortedBands.map { max(0.05, min(5.0, $0.bandwidth)) }
-                    
+
                     self.eqFrequencies = newFrequencies
                     self.eqGains = newGains
                     self.eqBandwidths = newBandwidths
@@ -375,9 +653,10 @@ class EQManager: ObservableObject {
                         self.configureEQBands()
                         print("✅ Reconfigured existing EQ node with \(newFrequencies.count) input bands")
                     }
+
+                    self.applyGlobalGain()
                 }
-                
-                applyGlobalGain()
+
                 print("✅ Applied EQ preset: \(preset.name)")
             } catch {
                 print("❌ Failed to apply EQ settings: \(error)")
@@ -386,10 +665,48 @@ class EQManager: ObservableObject {
     }
 
     private func applyGlobalGain() {
-        let globalGainFloat = Float(globalGain)
-        eqNode?.globalGain = globalGainFloat
-        
+        eqNode?.globalGain = isEnabled ? Float(globalGain) : 0.0
+
         SFBAudioEngineManager.shared.updateEQSettings()
+    }
+
+    private func applyReverbSettings(forceReloadPreset: Bool = false) {
+        if let reverbNode {
+            if forceReloadPreset || appliedReverbPreset != reverbPreset {
+                reverbNode.loadFactoryPreset(reverbPreset.avPreset)
+                appliedReverbPreset = reverbPreset
+            }
+            // Always set wetDryMix after loadFactoryPreset, since factory presets can reset mix level.
+            reverbNode.wetDryMix = Float(reverbWetDryMix)
+            let shouldBypass = !reverbEnabled
+            let wasActive = !reverbNode.bypass
+            reverbNode.bypass = shouldBypass
+            if shouldBypass && wasActive {
+                reverbNode.reset()
+            }
+        }
+
+        SFBAudioEngineManager.shared.updateReverbSettings()
+        print("🎛️ Reverb updated: enabled=\(reverbEnabled), preset=\(reverbPreset.rawValue), wetDryMix=\(reverbWetDryMix.rounded(toPlaces: 1))%")
+    }
+
+    /// Clears any lingering reverb delay tail (call on stop, seek, or track switch).
+    func resetReverbTail() {
+        reverbNode?.reset()
+        SFBAudioEngineManager.shared.resetReverbTail()
+    }
+
+    /// Resets reverb preset and wet/dry mix back to defaults.
+    func resetReverb(disable: Bool = false) {
+        isLoadingSettings = true
+        reverbPreset = .defaultPreset
+        reverbWetDryMix = ReverbPreset.defaultWetDryMix
+        if disable {
+            reverbEnabled = false
+        }
+        isLoadingSettings = false
+        applyReverbSettings(forceReloadPreset: true)
+        saveSettings()
     }
 
 
@@ -474,6 +791,7 @@ class EQManager: ObservableObject {
                 self.currentPreset = nil
             }
             self.loadPresets()
+            self.reloadDevicesAndProfiles()
         }
     }
 
@@ -522,23 +840,57 @@ class EQManager: ObservableObject {
 
     // MARK: - Settings Persistence
 
-    private func loadSettings() {
+    private func currentProfileSnapshot() -> EQProfileSnapshot {
+        EQProfileSnapshot(
+            eqEnabled: isEnabled,
+            presetId: currentPreset?.id,
+            globalGain: globalGain,
+            reverbEnabled: reverbEnabled,
+            reverbPreset: reverbPreset,
+            reverbWetDryMix: reverbWetDryMix
+        )
+    }
+
+    private func loadInitialState() {
         Task {
             do {
+                try await seedStandardOutputCategoriesIfNeeded()
+
+                let presets = try await databaseManager.getAllEQPresets()
+                let devices = try await databaseManager.getAllEQAudioDevices()
+                let profiles = try await databaseManager.getAllEQDeviceProfiles()
+
                 if let settings = try await databaseManager.getEQSettings() {
+                    let loadedPreset: EQPreset?
+                    if let activePresetId = settings.activePresetId {
+                        if let cached = presets.first(where: { $0.id == activePresetId }) {
+                            loadedPreset = cached
+                        } else {
+                            loadedPreset = try? await databaseManager.getEQPreset(id: activePresetId)
+                        }
+                    } else {
+                        loadedPreset = nil
+                    }
+
                     await MainActor.run {
+                        self.availablePresets = presets
+                        self.knownDevices = devices
+                        self.deviceProfiles = profiles
+                        self.fallbackProfile = settings.fallbackProfile
+
+                        self.isLoadingSettings = true
                         self.isEnabled = settings.isEnabled
                         self.globalGain = settings.globalGain
-                        if let activePresetId = settings.activePresetId {
-                            // Load the active preset
-                            Task {
-                                if let preset = try? await self.databaseManager.getEQPreset(id: activePresetId) {
-                                    await MainActor.run {
-                                        self.currentPreset = preset
-                                    }
-                                }
-                            }
-                        }
+                        self.currentPreset = loadedPreset
+                        self.reverbEnabled = settings.reverbEnabled
+                        self.reverbPreset = settings.reverbPreset
+                        self.reverbWetDryMix = Self.clampedWetDryMix(settings.reverbWetDryMix)
+                        self.autoSwitchByDevice = settings.autoSwitchByDevice
+                        self.isLoadingSettings = false
+                        self.hasCompletedInitialLoad = true
+
+                        self.applyEQSettings()
+                        self.applyReverbSettings(forceReloadPreset: true)
                     }
                 } else {
                     // Create default settings
@@ -546,30 +898,621 @@ class EQManager: ObservableObject {
                         isEnabled: false,
                         activePresetId: nil,
                         globalGain: 0.0,
+                        reverbEnabled: false,
+                        reverbPreset: .defaultPreset,
+                        reverbWetDryMix: ReverbPreset.defaultWetDryMix,
+                        autoSwitchByDevice: false,
+                        fallbackProfileJSON: nil,
                         updatedAt: Int64(Date().timeIntervalSince1970)
                     )
                     try await databaseManager.saveEQSettings(defaultSettings)
+
+                    await MainActor.run {
+                        self.availablePresets = presets
+                        self.knownDevices = devices
+                        self.deviceProfiles = profiles
+                        self.hasCompletedInitialLoad = true
+                    }
+                }
+
+                await MainActor.run {
+                    self.refreshConnectedAudioDevice(forceApplyAutoSwitch: true)
                 }
             } catch {
-                print("❌ Failed to load EQ settings: \(error)")
+                print("❌ Failed to load EQ initial state: \(error)")
             }
         }
     }
 
     private func saveSettings() {
+        var settings = EQSettings(
+            isEnabled: self.isEnabled,
+            activePresetId: self.currentPreset?.id,
+            globalGain: self.globalGain,
+            reverbEnabled: self.reverbEnabled,
+            reverbPreset: self.reverbPreset,
+            reverbWetDryMix: self.reverbWetDryMix,
+            autoSwitchByDevice: self.autoSwitchByDevice,
+            updatedAt: Int64(Date().timeIntervalSince1970)
+        )
+        settings.fallbackProfile = self.fallbackProfile
+        latestSettingsToSave = settings
+
+        guard saveSettingsTask == nil else { return }
+
+        saveSettingsTask = Task { [weak self] in
+            while let self, let settings = self.latestSettingsToSave {
+                self.latestSettingsToSave = nil
+                do {
+                    try await self.databaseManager.saveEQSettings(settings)
+                } catch {
+                    print("❌ Failed to save EQ settings: \(error)")
+                }
+            }
+            self?.saveSettingsTask = nil
+        }
+    }
+
+    // MARK: - Per-Device Auto-Switching
+
+    private func seedStandardOutputCategoriesIfNeeded() async throws {
+        let existing = try await databaseManager.getAllEQAudioDevices()
+        let existingKeys = Set(existing.map(\.deviceKey))
+        let now = Int64(Date().timeIntervalSince1970)
+
+        for kind in AudioOutputPortKind.standardSelectableKinds {
+            let key = EQAudioDevice.makeDeviceKey(matchScope: .portType, portKind: kind, name: kind.displayName)
+            guard !existingKeys.contains(key) else { continue }
+            let device = EQAudioDevice(
+                deviceKey: key,
+                name: kind.displayName,
+                portKind: kind,
+                matchScope: .portType,
+                portUID: nil,
+                isCustom: false,
+                lastConnectedAt: nil,
+                createdAt: now,
+                updatedAt: now
+            )
+            _ = try await databaseManager.upsertEQAudioDevice(device)
+        }
+    }
+
+    private func reloadDevicesAndProfiles() {
         Task {
             do {
-                let settings = EQSettings(
-                    isEnabled: self.isEnabled,
-                    activePresetId: self.currentPreset?.id,
-                    globalGain: self.globalGain,
-                    updatedAt: Int64(Date().timeIntervalSince1970)
-                )
-                try await databaseManager.saveEQSettings(settings)
+                let devices = try await databaseManager.getAllEQAudioDevices()
+                let profiles = try await databaseManager.getAllEQDeviceProfiles()
+                await MainActor.run {
+                    self.knownDevices = devices
+                    self.deviceProfiles = profiles
+                    if let activeId = self.activeMatchedDevice?.id {
+                        self.activeMatchedDevice = devices.first(where: { $0.id == activeId })
+                        self.activeDeviceProfile = profiles.first(where: { $0.deviceId == activeId })
+                    }
+                }
             } catch {
-                print("❌ Failed to save EQ settings: \(error)")
+                print("❌ Failed to reload EQ devices/profiles: \(error)")
             }
         }
+    }
+
+    private func startObservingAudioRoutes() {
+        // Use a block observer (not @objc selector) because routeChangeNotification
+        // posts on a background thread and EQManager is @MainActor-isolated.
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: nil
+        ) { @Sendable [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshConnectedAudioDevice(forceApplyAutoSwitch: false)
+            }
+        }
+    }
+
+    /// Reads the current `AVAudioSession` output route, records newly observed devices
+    /// for offline selection, and triggers automatic EQ/Reverb switching when enabled.
+    func refreshConnectedAudioDevice(forceApplyAutoSwitch: Bool = false) {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        // Ignore transient empty output lists (e.g., mid-interruption / nav prompts).
+        guard !outputs.isEmpty else { return }
+
+        let primary = Self.selectPrimaryOutput(from: outputs)
+        let newOutput = ConnectedAudioOutput(
+            uid: primary.uid,
+            name: primary.portName,
+            portKind: AudioOutputPortKind(avPort: primary.portType),
+            rawPortType: primary.portType.rawValue
+        )
+
+        let outputChanged = newOutput != connectedOutput
+        connectedOutput = newOutput
+
+        if outputChanged || forceApplyAutoSwitch {
+            recordObservedOutput(newOutput)
+        }
+
+        if hasCompletedInitialLoad && autoSwitchByDevice && (outputChanged || forceApplyAutoSwitch) {
+            evaluateAutoSwitchForCurrentOutput(forceApply: forceApplyAutoSwitch)
+        }
+    }
+
+    private nonisolated static func selectPrimaryOutput(from outputs: [AVAudioSessionPortDescription]) -> AVAudioSessionPortDescription {
+        // Prefer external audio outputs over built-in speaker/receiver when multiple outputs exist.
+        if let external = outputs.first(where: { !AudioOutputPortKind(avPort: $0.portType).isBuiltIn }) {
+            return external
+        }
+        return outputs[0]
+    }
+
+    /// Returns whether an observed output represents a distinct named hardware device
+    /// versus a generic built-in/unnamed port already covered by a `.portType` category.
+    private nonisolated static func shouldRecordAsSpecificDevice(_ output: ConnectedAudioOutput) -> Bool {
+        if output.portKind.isBuiltIn {
+            return false
+        }
+        let normalized = EQAudioDevice.normalizedName(output.name)
+        guard !normalized.isEmpty else { return false }
+        if output.portKind == .headphones && (normalized == "headphones" || normalized == "wired headphones") {
+            return false
+        }
+        return true
+    }
+
+    private func recordObservedOutput(_ output: ConnectedAudioOutput) {
+        let now = Int64(Date().timeIntervalSince1970)
+        let isSpecific = Self.shouldRecordAsSpecificDevice(output)
+        let normalizedOutputName = EQAudioDevice.normalizedName(output.name)
+
+        // If a manually pre-added specific device matches this newly connected device by name,
+        // update that existing record (backfilling portUID and portKind) so its profile stays linked.
+        let preAddedMatch = isSpecific
+            ? knownDevices.first(where: {
+                $0.matchScope == .specificDevice
+                && ($0.portUID == nil || $0.portUID?.isEmpty == true)
+                && EQAudioDevice.normalizedName($0.name) == normalizedOutputName
+            })
+            : nil
+
+        Task {
+            do {
+                if var matched = preAddedMatch {
+                    matched.portKind = output.portKind
+                    matched.portUID = output.uid.isEmpty ? matched.portUID : output.uid
+                    matched.isCustom = false
+                    matched.lastConnectedAt = now
+                    matched.updatedAt = now
+                    _ = try await databaseManager.upsertEQAudioDevice(matched)
+                } else if isSpecific {
+                    let key = EQAudioDevice.makeDeviceKey(
+                        matchScope: .specificDevice,
+                        portKind: output.portKind,
+                        name: output.name
+                    )
+                    let device = EQAudioDevice(
+                        deviceKey: key,
+                        name: output.name.trimmingCharacters(in: .whitespacesAndNewlines),
+                        portKind: output.portKind,
+                        matchScope: .specificDevice,
+                        portUID: output.uid.isEmpty ? nil : output.uid,
+                        isCustom: false,
+                        lastConnectedAt: now,
+                        createdAt: now,
+                        updatedAt: now
+                    )
+                    _ = try await databaseManager.upsertEQAudioDevice(device)
+                }
+
+                // Also stamp lastConnectedAt on the matching standard port-type category if present.
+                let categoryKey = EQAudioDevice.makeDeviceKey(
+                    matchScope: .portType,
+                    portKind: output.portKind,
+                    name: output.portKind.displayName
+                )
+                if let existingCategory = knownDevices.first(where: { $0.deviceKey == categoryKey }) {
+                    var updatedCategory = existingCategory
+                    updatedCategory.lastConnectedAt = now
+                    updatedCategory.updatedAt = now
+                    _ = try await databaseManager.upsertEQAudioDevice(updatedCategory)
+                }
+
+                let refreshedDevices = try await databaseManager.getAllEQAudioDevices()
+                let refreshedProfiles = try await databaseManager.getAllEQDeviceProfiles()
+                await MainActor.run {
+                    self.knownDevices = refreshedDevices
+                    self.deviceProfiles = refreshedProfiles
+                    if self.autoSwitchByDevice && self.hasCompletedInitialLoad {
+                        self.evaluateAutoSwitchForCurrentOutput(forceApply: false)
+                    }
+                }
+            } catch {
+                print("⚠️ Failed to record connected audio output \(output.name): \(error)")
+            }
+        }
+    }
+
+    /// Deterministic device-to-profile matcher, pure and testable without audio hardware.
+    ///
+    /// Precedence (among profiles with `isEnabled == true`):
+    /// 1. Specific device matching `portUID`
+    /// 2. Specific device matching normalized `name` + exact `portKind`
+    /// 3. Specific device matching normalized `name` with `portKind == .other`
+    /// 4. Specific device matching normalized `name` (any `portKind`)
+    /// 5. Generic `.portType` rule matching exact `portKind`
+    /// 6. Generic `.portType` `.bluetoothA2DP` rule for `.bluetoothLE` headphones
+    nonisolated static func matchDeviceAndProfile(
+        for output: ConnectedAudioOutput,
+        devices: [EQAudioDevice],
+        profiles: [EQDeviceProfile]
+    ) -> (EQAudioDevice, EQDeviceProfile)? {
+        let enabledProfilesByDeviceId: [Int64: EQDeviceProfile] = Dictionary(
+            uniqueKeysWithValues: profiles.compactMap { profile in
+                profile.isEnabled ? (profile.deviceId, profile) : nil
+            }
+        )
+        guard !enabledProfilesByDeviceId.isEmpty else { return nil }
+
+        let candidates: [(EQAudioDevice, EQDeviceProfile)] = devices.compactMap { device in
+            guard let id = device.id, let profile = enabledProfilesByDeviceId[id] else { return nil }
+            return (device, profile)
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let specificCandidates = candidates.filter { $0.0.matchScope == .specificDevice }
+        let normalizedOutputName = EQAudioDevice.normalizedName(output.name)
+
+        // 1. Exact UID match
+        if !output.uid.isEmpty,
+           let match = specificCandidates.first(where: { $0.0.portUID == output.uid }) {
+            return match
+        }
+
+        // 2. Normalized name + exact portKind
+        if !normalizedOutputName.isEmpty,
+           let match = specificCandidates.first(where: {
+               $0.0.portKind == output.portKind && EQAudioDevice.normalizedName($0.0.name) == normalizedOutputName
+           }) {
+            return match
+        }
+
+        // 3. Normalized name + .other (custom pre-added device without a specific port kind)
+        if !normalizedOutputName.isEmpty,
+           let match = specificCandidates.first(where: {
+               $0.0.portKind == .other && EQAudioDevice.normalizedName($0.0.name) == normalizedOutputName
+           }) {
+            return match
+        }
+
+        // 4. Normalized name across any portKind (e.g., pre-added as Bluetooth A2DP, connected as Bluetooth LE)
+        if !normalizedOutputName.isEmpty,
+           let match = specificCandidates.first(where: {
+               EQAudioDevice.normalizedName($0.0.name) == normalizedOutputName
+           }) {
+            return match
+        }
+
+        let portCandidates = candidates.filter { $0.0.matchScope == .portType }
+
+        // 5. Generic port-type match
+        if let match = portCandidates.first(where: { $0.0.portKind == output.portKind }) {
+            return match
+        }
+
+        // 6. Bluetooth LE audio falls back to generic Bluetooth Audio rule (HFP excluded to avoid call/nav churn)
+        if output.portKind == .bluetoothLE,
+           let match = portCandidates.first(where: { $0.0.portKind == .bluetoothA2DP }) {
+            return match
+        }
+
+        return nil
+    }
+
+    /// Evaluates the currently connected output against saved per-device profiles and
+    /// applies the matching profile (or restores fallback settings if unmapped).
+    func evaluateAutoSwitchForCurrentOutput(forceApply: Bool = false) {
+        guard autoSwitchByDevice, let output = connectedOutput else { return }
+
+        if let (matchedDevice, matchedProfile) = Self.matchDeviceAndProfile(
+            for: output,
+            devices: knownDevices,
+            profiles: deviceProfiles
+        ) {
+            let alreadyApplied = activeMatchedDevice?.id == matchedDevice.id
+                && activeDeviceProfile?.id == matchedProfile.id
+                && activeDeviceProfile?.updatedAt == matchedProfile.updatedAt
+            guard forceApply || !alreadyApplied else { return }
+
+            // Preserve the user's pre-switch settings once before entering device-managed mode.
+            if activeMatchedDevice == nil && fallbackProfile == nil {
+                fallbackProfile = currentProfileSnapshot()
+            }
+
+            activeMatchedDevice = matchedDevice
+            activeDeviceProfile = matchedProfile
+            applyProfileSnapshot(matchedProfile.snapshot)
+            print("🎧 Auto-switched EQ/Reverb for '\(matchedDevice.name)' (EQ=\(matchedProfile.eqEnabled), presetId=\(matchedProfile.presetId.map(String.init) ?? "none"), reverb=\(matchedProfile.reverbEnabled))")
+        } else {
+            // No rule for the connected device: restore fallback settings if we were on a mapped device.
+            guard activeMatchedDevice != nil || activeDeviceProfile != nil else { return }
+            activeMatchedDevice = nil
+            activeDeviceProfile = nil
+            if let snapshot = fallbackProfile {
+                fallbackProfile = nil
+                applyProfileSnapshot(snapshot)
+                print("🎧 Restored default EQ/Reverb settings for unmapped output '\(output.name)'")
+            } else {
+                saveSettings()
+            }
+        }
+    }
+
+    private func applyProfileSnapshot(_ snapshot: EQProfileSnapshot) {
+        let resolvedPreset: EQPreset? = snapshot.presetId.flatMap { targetId in
+            availablePresets.first(where: { $0.id == targetId })
+        }
+
+        isLoadingSettings = true
+        isEnabled = snapshot.eqEnabled
+        currentPreset = resolvedPreset
+        globalGain = snapshot.globalGain
+        reverbEnabled = snapshot.reverbEnabled
+        reverbPreset = snapshot.reverbPreset
+        reverbWetDryMix = Self.clampedWetDryMix(snapshot.reverbWetDryMix)
+        isLoadingSettings = false
+
+        applyEQSettings()
+        applyReverbSettings(forceReloadPreset: true)
+        saveSettings()
+
+        // If the preset wasn't yet in memory (e.g. cold cache), resolve it asynchronously from DB.
+        if let targetId = snapshot.presetId, resolvedPreset == nil {
+            Task {
+                if let fetched = try? await databaseManager.getEQPreset(id: targetId) {
+                    await MainActor.run {
+                        guard self.currentPreset == nil else { return }
+                        self.isLoadingSettings = true
+                        self.currentPreset = fetched
+                        self.isLoadingSettings = false
+                        self.applyEQSettings()
+                        self.saveSettings()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Per-Device Management API (Works Online & Offline)
+
+    /// Returns whether `device` corresponds to the currently connected audio output.
+    func isDeviceCurrentlyConnected(_ device: EQAudioDevice) -> Bool {
+        guard let output = connectedOutput else { return false }
+        switch device.matchScope {
+        case .portType:
+            return device.portKind == output.portKind
+                || (device.portKind == .bluetoothA2DP && output.portKind == .bluetoothLE)
+        case .specificDevice:
+            if let uid = device.portUID, !uid.isEmpty, uid == output.uid {
+                return true
+            }
+            let deviceName = EQAudioDevice.normalizedName(device.name)
+            let outputName = EQAudioDevice.normalizedName(output.name)
+            return !deviceName.isEmpty && deviceName == outputName
+        }
+    }
+
+    func deviceProfile(forDeviceId deviceId: Int64) -> EQDeviceProfile? {
+        deviceProfiles.first(where: { $0.deviceId == deviceId })
+    }
+
+    func device(for profile: EQDeviceProfile) -> EQAudioDevice? {
+        knownDevices.first(where: { $0.id == profile.deviceId })
+    }
+
+    func preset(for profile: EQDeviceProfile) -> EQPreset? {
+        guard let presetId = profile.presetId else { return nil }
+        return availablePresets.first(where: { $0.id == presetId })
+    }
+
+    /// Manually registers an audio device by name & output type so the user can configure
+    /// an auto-switching EQ profile for it BEFORE it is ever connected.
+    @discardableResult
+    func addCustomDevice(name: String, portKind: AudioOutputPortKind = .bluetoothA2DP) async throws -> EQAudioDevice {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw EQError.invalidDeviceName
+        }
+
+        let now = Int64(Date().timeIntervalSince1970)
+        let key = EQAudioDevice.makeDeviceKey(matchScope: .specificDevice, portKind: portKind, name: trimmed)
+        let device = EQAudioDevice(
+            deviceKey: key,
+            name: trimmed,
+            portKind: portKind,
+            matchScope: .specificDevice,
+            portUID: nil,
+            isCustom: true,
+            lastConnectedAt: nil,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        let saved = try await databaseManager.upsertEQAudioDevice(device)
+        let refreshedDevices = try await databaseManager.getAllEQAudioDevices()
+        await MainActor.run {
+            self.knownDevices = refreshedDevices
+        }
+        return saved
+    }
+
+    /// Renames a user-specific device entry.
+    @discardableResult
+    func renameDevice(_ device: EQAudioDevice, to newName: String) async throws -> EQAudioDevice {
+        guard device.matchScope == .specificDevice, let deviceId = device.id else {
+            throw EQError.cannotModifyBuiltInDeviceCategory
+        }
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw EQError.invalidDeviceName
+        }
+
+        var updated = device
+        updated.name = trimmed
+        updated.deviceKey = EQAudioDevice.makeDeviceKey(
+            matchScope: .specificDevice,
+            portKind: device.portKind,
+            name: trimmed
+        )
+        updated.updatedAt = Int64(Date().timeIntervalSince1970)
+
+        try databaseManager.write { db in
+            try updated.update(db)
+        }
+
+        let refreshedDevices = try await databaseManager.getAllEQAudioDevices()
+        await MainActor.run {
+            self.knownDevices = refreshedDevices
+            if self.activeMatchedDevice?.id == deviceId {
+                self.activeMatchedDevice = refreshedDevices.first(where: { $0.id == deviceId })
+            }
+        }
+        return refreshedDevices.first(where: { $0.id == deviceId }) ?? updated
+    }
+
+    /// Deletes a specific device and its associated EQ profile.
+    /// Built-in output categories (`.portType`) cannot be deleted; remove their profile instead.
+    func deleteDevice(_ device: EQAudioDevice) async throws {
+        guard device.matchScope == .specificDevice, let deviceId = device.id else {
+            throw EQError.cannotModifyBuiltInDeviceCategory
+        }
+
+        try await databaseManager.deleteEQAudioDevice(id: deviceId)
+        let refreshedDevices = try await databaseManager.getAllEQAudioDevices()
+        let refreshedProfiles = try await databaseManager.getAllEQDeviceProfiles()
+
+        await MainActor.run {
+            self.knownDevices = refreshedDevices
+            self.deviceProfiles = refreshedProfiles
+            if self.autoSwitchByDevice {
+                self.evaluateAutoSwitchForCurrentOutput(forceApply: self.activeMatchedDevice?.id == deviceId)
+            }
+        }
+    }
+
+    /// Creates or updates the full EQ & Reverb auto-switch profile for any known device
+    /// (whether currently connected or disconnected).
+    @discardableResult
+    func setDeviceProfile(
+        forDeviceId deviceId: Int64,
+        isEnabled: Bool = true,
+        eqEnabled: Bool,
+        presetId: Int64?,
+        globalGain: Double = 0.0,
+        reverbEnabled: Bool = false,
+        reverbPreset: ReverbPreset = .defaultPreset,
+        reverbWetDryMix: Double = ReverbPreset.defaultWetDryMix
+    ) async throws -> EQDeviceProfile {
+        let now = Int64(Date().timeIntervalSince1970)
+        let existing = deviceProfile(forDeviceId: deviceId)
+        let profile = EQDeviceProfile(
+            id: existing?.id,
+            deviceId: deviceId,
+            isEnabled: isEnabled,
+            eqEnabled: eqEnabled,
+            presetId: presetId,
+            globalGain: globalGain,
+            reverbEnabled: reverbEnabled,
+            reverbPreset: reverbPreset,
+            reverbWetDryMix: Self.clampedWetDryMix(reverbWetDryMix),
+            createdAt: existing?.createdAt ?? now,
+            updatedAt: now
+        )
+
+        let saved = try await databaseManager.saveEQDeviceProfile(profile)
+        let refreshedProfiles = try await databaseManager.getAllEQDeviceProfiles()
+
+        await MainActor.run {
+            self.deviceProfiles = refreshedProfiles
+            if self.autoSwitchByDevice {
+                let affectsActive = self.activeMatchedDevice?.id == deviceId
+                    || self.knownDevices.first(where: { $0.id == deviceId }).map { self.isDeviceCurrentlyConnected($0) } == true
+                self.evaluateAutoSwitchForCurrentOutput(forceApply: affectsActive)
+            }
+        }
+        return saved
+    }
+
+    /// Convenience helper to assign an EQ preset to a device (connected or disconnected)
+    /// while preserving any existing gain/reverb settings for that device.
+    @discardableResult
+    func assignPreset(
+        _ preset: EQPreset?,
+        toDeviceId deviceId: Int64,
+        enableEQ: Bool = true
+    ) async throws -> EQDeviceProfile {
+        let existing = deviceProfile(forDeviceId: deviceId)
+        return try await setDeviceProfile(
+            forDeviceId: deviceId,
+            isEnabled: existing?.isEnabled ?? true,
+            eqEnabled: enableEQ,
+            presetId: preset?.id,
+            globalGain: existing?.globalGain ?? 0.0,
+            reverbEnabled: existing?.reverbEnabled ?? false,
+            reverbPreset: existing?.reverbPreset ?? .defaultPreset,
+            reverbWetDryMix: existing?.reverbWetDryMix ?? ReverbPreset.defaultWetDryMix
+        )
+    }
+
+    /// Toggles whether a specific device's saved auto-switch rule is active without deleting it.
+    func setDeviceProfileEnabled(_ enabled: Bool, forDeviceId deviceId: Int64) async throws {
+        guard let existing = deviceProfile(forDeviceId: deviceId) else {
+            throw EQError.deviceProfileNotFound
+        }
+        _ = try await setDeviceProfile(
+            forDeviceId: deviceId,
+            isEnabled: enabled,
+            eqEnabled: existing.eqEnabled,
+            presetId: existing.presetId,
+            globalGain: existing.globalGain,
+            reverbEnabled: existing.reverbEnabled,
+            reverbPreset: existing.reverbPreset,
+            reverbWetDryMix: existing.reverbWetDryMix
+        )
+    }
+
+    /// Removes the auto-switch rule for a device while keeping the device in `knownDevices`.
+    func removeDeviceProfile(forDeviceId deviceId: Int64) async throws {
+        try await databaseManager.deleteEQDeviceProfile(forDeviceId: deviceId)
+        let refreshedProfiles = try await databaseManager.getAllEQDeviceProfiles()
+
+        await MainActor.run {
+            self.deviceProfiles = refreshedProfiles
+            if self.autoSwitchByDevice {
+                self.evaluateAutoSwitchForCurrentOutput(forceApply: self.activeMatchedDevice?.id == deviceId)
+            }
+        }
+    }
+
+    /// Saves the current live EQ & Reverb settings onto any known device's profile.
+    @discardableResult
+    func saveCurrentSettings(toDeviceId deviceId: Int64, enableProfile: Bool = true) async throws -> EQDeviceProfile {
+        return try await setDeviceProfile(
+            forDeviceId: deviceId,
+            isEnabled: enableProfile,
+            eqEnabled: isEnabled,
+            presetId: currentPreset?.id,
+            globalGain: globalGain,
+            reverbEnabled: reverbEnabled,
+            reverbPreset: reverbPreset,
+            reverbWetDryMix: reverbWetDryMix
+        )
+    }
+
+    /// Saves manual tweaks made during playback back to the currently matched auto-switch device.
+    @discardableResult
+    func saveCurrentSettingsToActiveDevice() async throws -> EQDeviceProfile? {
+        guard let deviceId = activeMatchedDevice?.id else { return nil }
+        return try await saveCurrentSettings(toDeviceId: deviceId, enableProfile: true)
     }
 
     // MARK: - GraphicEQ Import
@@ -669,6 +1612,9 @@ enum EQError: Error, LocalizedError {
     case invalidImportData
     case invalidGraphicEQFormat
     case presetNotFound
+    case invalidDeviceName
+    case cannotModifyBuiltInDeviceCategory
+    case deviceProfileNotFound
 
     var errorDescription: String? {
         switch self {
@@ -680,6 +1626,12 @@ enum EQError: Error, LocalizedError {
             return "Invalid GraphicEQ format. Expected format: 'GraphicEQ: freq1 gain1; freq2 gain2; ...'"
         case .presetNotFound:
             return "Preset not found"
+        case .invalidDeviceName:
+            return "Device name cannot be empty"
+        case .cannotModifyBuiltInDeviceCategory:
+            return "Built-in output categories cannot be renamed or deleted"
+        case .deviceProfileNotFound:
+            return "Device EQ profile not found"
         }
     }
 }

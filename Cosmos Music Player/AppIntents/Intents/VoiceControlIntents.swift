@@ -23,6 +23,7 @@ enum VoiceIntentError: Error, CustomLocalizedStringResourceConvertible {
     case songNotFound(String)
     case nothingFound(String)
     case mixesNotReady
+    case mixesDisabled
     case emptyLibrary
     case playbackDidNotStart
 
@@ -36,6 +37,8 @@ enum VoiceIntentError: Error, CustomLocalizedStringResourceConvertible {
             "I couldn't find \(name) in your Cosmos library."
         case .mixesNotReady:
             "Your mixes aren't ready yet. Open Cosmos once so it can make them."
+        case .mixesDisabled:
+            "Mixes are turned off in Cosmos settings."
         case .emptyLibrary:
             "There's no music in your Cosmos library yet."
         case .playbackDidNotStart:
@@ -72,6 +75,7 @@ struct PlayMixIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         IntentRuntime.begin("PlayMixIntent")
         defer { IntentRuntime.end("PlayMixIntent") }
+        guard MixStore.isEnabled else { throw VoiceIntentError.mixesDisabled }
         SiriDiag.log("APP PlayMixIntent mix=\(mix?.id ?? "nil")")
         await CosmosSiriActions.ensureMixesLoaded(timeout: 4.5)
 
@@ -111,6 +115,7 @@ struct PlaySongRadioIntent: AudioPlaybackIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         IntentRuntime.begin("PlaySongRadioIntent")
         defer { IntentRuntime.end("PlaySongRadioIntent") }
+        guard MixStore.isEnabled else { throw VoiceIntentError.mixesDisabled }
         do {
             let seed: Track
             if let name = songName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {

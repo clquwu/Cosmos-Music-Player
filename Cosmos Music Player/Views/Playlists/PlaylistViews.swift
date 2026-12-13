@@ -30,8 +30,133 @@ fileprivate extension UIImage {
     }
 }
 
+struct PlaylistContextMenuItems: View {
+    let playlist: Playlist
+    let hasSongs: Bool
+    let mixesEnabled: Bool
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        if mixesEnabled, let playlistId = playlist.id {
+            Button {
+                MixStore.shared.playPlaylistMix(playlistId: playlistId)
+            } label: {
+                Label(Localized.playlistMix, systemImage: "dot.radiowaves.left.and.right")
+            }
+            .disabled(!hasSongs)
+        }
+
+        Button(action: onEdit) {
+            Label(Localized.editPlaylist, systemImage: "pencil")
+        }
+
+        Divider()
+
+        Button(role: .destructive, action: onDelete) {
+            Label(Localized.deletePlaylist, systemImage: "trash")
+        }
+    }
+}
+
+struct PlaylistManagementAlerts: ViewModifier {
+    @Binding var playlistToRename: Playlist?
+    @Binding var playlistToDelete: Playlist?
+    var onRenamed: ((Playlist, String) -> Void)? = nil
+    var onDeleted: ((Playlist) -> Void)? = nil
+
+    @EnvironmentObject private var appCoordinator: AppCoordinator
+    @State private var editedName = ""
+
+    private var trimmedName: String {
+        editedName.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: playlistToRename?.id, initial: true) { _, _ in
+                if let playlist = playlistToRename {
+                    editedName = playlist.title
+                }
+            }
+            .alert(
+                Localized.editPlaylist,
+                isPresented: Binding(
+                    get: { playlistToRename != nil },
+                    set: { if !$0 { playlistToRename = nil } }
+                )
+            ) {
+                TextField(Localized.playlistNamePlaceholder, text: $editedName)
+                Button(Localized.save) {
+                    guard let playlist = playlistToRename,
+                          let playlistId = playlist.id,
+                          !trimmedName.isEmpty else { return }
+                    let newTitle = trimmedName
+                    do {
+                        try appCoordinator.renamePlaylist(playlistId: playlistId, newTitle: newTitle)
+                        onRenamed?(playlist, newTitle)
+                    } catch {
+                        print("Failed to rename playlist: \(error)")
+                    }
+                    playlistToRename = nil
+                }
+                .disabled(trimmedName.isEmpty)
+                Button(Localized.cancel, role: .cancel) {
+                    playlistToRename = nil
+                }
+            } message: {
+                Text(Localized.enterNewName)
+            }
+            .alert(
+                Localized.deletePlaylist,
+                isPresented: Binding(
+                    get: { playlistToDelete != nil },
+                    set: { if !$0 { playlistToDelete = nil } }
+                )
+            ) {
+                Button(Localized.delete, role: .destructive) {
+                    guard let playlist = playlistToDelete,
+                          let playlistId = playlist.id else { return }
+                    do {
+                        try appCoordinator.deletePlaylist(playlistId: playlistId)
+                        onDeleted?(playlist)
+                    } catch {
+                        print("Failed to delete playlist: \(error)")
+                    }
+                    playlistToDelete = nil
+                }
+                Button(Localized.cancel, role: .cancel) {
+                    playlistToDelete = nil
+                }
+            } message: {
+                if let playlist = playlistToDelete {
+                    Text(Localized.deletePlaylistConfirmation(playlist.title))
+                }
+            }
+    }
+}
+
+extension View {
+    func playlistManagementAlerts(
+        playlistToRename: Binding<Playlist?>,
+        playlistToDelete: Binding<Playlist?>,
+        onRenamed: ((Playlist, String) -> Void)? = nil,
+        onDeleted: ((Playlist) -> Void)? = nil
+    ) -> some View {
+        modifier(
+            PlaylistManagementAlerts(
+                playlistToRename: playlistToRename,
+                playlistToDelete: playlistToDelete,
+                onRenamed: onRenamed,
+                onDeleted: onDeleted
+            )
+        )
+    }
+}
+
 struct PlaylistsScreen: View {
     @EnvironmentObject private var appCoordinator: AppCoordinator
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
     @State private var playlists: [Playlist] = []
     @State private var isEditMode: Bool = false
     @State private var playlistToEdit: Playlist?
@@ -89,12 +214,20 @@ struct PlaylistsScreen: View {
                                 }
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button {
-                                        MixStore.shared.playPlaylistMix(playlistId: playlistId)
-                                    } label: {
-                                        Label(Localized.playlistMix, systemImage: "dot.radiowaves.left.and.right")
-                                    }
-                                    .disabled(tracks.isEmpty)
+                                    PlaylistContextMenuItems(
+                                        playlist: playlist,
+                                        hasSongs: !tracks.isEmpty,
+                                        mixesEnabled: mixesEnabled,
+                                        onEdit: {
+                                            playlistToEdit = playlist
+                                            editPlaylistName = playlist.title
+                                            showEditDialog = true
+                                        },
+                                        onDelete: {
+                                            playlistToDelete = playlist
+                                            showDeleteConfirmation = true
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -130,11 +263,12 @@ struct PlaylistsScreen: View {
         .alert(Localized.editPlaylist, isPresented: $showEditDialog) {
             TextField(Localized.playlistNamePlaceholder, text: $editPlaylistName)
             Button(Localized.save) {
-                if let playlist = playlistToEdit, !editPlaylistName.isEmpty {
-                    editPlaylist(playlist, newName: editPlaylistName)
+                let trimmed = editPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let playlist = playlistToEdit, !trimmed.isEmpty {
+                    editPlaylist(playlist, newName: trimmed)
                 }
             }
-            .disabled(editPlaylistName.isEmpty)
+            .disabled(editPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button(Localized.cancel, role: .cancel) { }
         } message: {
             Text(Localized.enterNewName)
@@ -705,7 +839,12 @@ struct PlaylistCardView: View {
 struct PlaylistDetailScreen: View {
 
     let playlist: Playlist
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appCoordinator: AppCoordinator
+    @AppStorage(MixStore.mixesEnabledKey) private var mixesEnabled = true
+    @State private var currentTitle: String = ""
+    @State private var playlistToRename: Playlist?
+    @State private var playlistToDelete: Playlist?
     @State private var tracks: [Track] = []
     @State private var isEditMode: Bool = false
     @State private var artworks: [UIImage] = []
@@ -728,6 +867,16 @@ struct PlaylistDetailScreen: View {
     @State private var searchIndex = TrackSearchIndex()
 
     private var isSearching: Bool { search.isSearching }
+
+    private var displayTitle: String {
+        currentTitle.isEmpty ? playlist.title : currentTitle
+    }
+
+    private var effectivePlaylist: Playlist {
+        var copy = playlist
+        copy.title = displayTitle
+        return copy
+    }
 
     private var playerEngine: PlayerEngine {
         appCoordinator.playerEngine
@@ -856,12 +1005,17 @@ struct PlaylistDetailScreen: View {
 
         return DetailPage {
             DetailHeader(
-                title: playlist.title,
+                title: displayTitle,
+                onEditTitle: isEditMode ? { playlistToRename = effectivePlaylist } : nil,
                 detail: detailLine,
                 isPlayDisabled: tracks.isEmpty,
                 onPlay: {
                     if let first = sortedTracks.first {
                         Task {
+                            if let playlistId = playlist.id {
+                                try? appCoordinator.updatePlaylistLastPlayed(playlistId: playlistId)
+                                ListeningHistory.shared.recordPlayContext(.playlist(id: playlistId), tracks: sortedTracks)
+                            }
                             await playerEngine.playTrack(first, queue: sortedTracks)
                         }
                     }
@@ -870,6 +1024,10 @@ struct PlaylistDetailScreen: View {
                     guard !sortedTracks.isEmpty else { return }
                     let shuffled = sortedTracks.shuffled()
                     Task {
+                        if let playlistId = playlist.id {
+                            try? appCoordinator.updatePlaylistLastPlayed(playlistId: playlistId)
+                            ListeningHistory.shared.recordPlayContext(.playlist(id: playlistId), tracks: shuffled)
+                        }
                         await playerEngine.playTrack(shuffled[0], queue: shuffled)
                     }
                 }
@@ -945,6 +1103,7 @@ struct PlaylistDetailScreen: View {
                                         in: visible,
                                         within: queue
                                     )
+                                ListeningHistory.shared.recordPlayContext(.playlist(id: playlistId), tracks: queue)
                                 await playerEngine.playTrack(at: start, in: queue)
                             }
                         }
@@ -991,7 +1150,7 @@ struct PlaylistDetailScreen: View {
         }
         .environment(\.editMode, .constant(isEditMode ? .active : .inactive))
         .background(ScreenSpecificBackgroundView(screen: .playlistDetail))
-        .navigationTitle(playlist.title)
+        .navigationTitle(displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarTitleDisplayMode(.inline)
         .librarySearchField(search, prompt: Localized.searchSongs)
@@ -999,7 +1158,7 @@ struct PlaylistDetailScreen: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 LibrarySearchButton(state: search)
                 // A mix grown from the whole playlist: mostly songs beyond it.
-                if !isEditMode, let playlistId = playlist.id {
+                if mixesEnabled, !isEditMode, let playlistId = playlist.id {
                     Button {
                         MixStore.shared.playPlaylistMix(playlistId: playlistId)
                     } label: {
@@ -1018,21 +1177,41 @@ struct PlaylistDetailScreen: View {
                         Label(Localized.done, systemImage: "checkmark")
                     }
                 } else {
-                    PlaylistMoreMenu(playlist: playlist, hasSongs: !tracks.isEmpty) {
-                        withAnimation {
-                            isEditMode = true
+                    PlaylistMoreMenu(
+                        playlist: effectivePlaylist,
+                        hasSongs: !tracks.isEmpty,
+                        onEdit: {
+                            withAnimation {
+                                isEditMode = true
+                            }
+                        },
+                        onDelete: {
+                            playlistToDelete = effectivePlaylist
                         }
-                    }
+                    )
                 }
             }
             .cosmosPlainBackground()
         }
         .onAppear {
+            if currentTitle.isEmpty {
+                currentTitle = playlist.title
+            }
             loadPlaylistTracks()
             loadSortPreference()
             loadCustomCover()
             loadArtistNameCache()
         }
+        .playlistManagementAlerts(
+            playlistToRename: $playlistToRename,
+            playlistToDelete: $playlistToDelete,
+            onRenamed: { _, newTitle in
+                currentTitle = newTitle
+            },
+            onDeleted: { _ in
+                dismiss()
+            }
+        )
         #if DEBUG
         // -cosmosDebugEdit 1 opens the playlist in edit mode, and `cover`
         // with the cover choices up - for screenshots.

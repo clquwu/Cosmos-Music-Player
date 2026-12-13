@@ -15,7 +15,12 @@ class ShareViewController: SLComposeServiceViewController {
     /// used to open the main app and report success unconditionally, so a
     /// share that matched nothing looked identical to one that worked.
     private var importedFileCount = 0
+    private var pendingSharedEntries: [[String: Data]] = []
     private let sharedFilesLock = NSLock()
+    /// Caps concurrent `NSItemProvider.loadItem` calls so large cloud shares
+    /// do not exceed the 120 MB iOS Share Extension memory limit.
+    private let attachmentSemaphore = DispatchSemaphore(value: 4)
+    private let attachmentWorkQueue = DispatchQueue(label: "dev.clq.Cosmos.shareAttachmentWorker", qos: .userInitiated, attributes: .concurrent)
     private var isProcessingAttachments = false
     private var hasCompletedRequest = false
     private var isPresentingNothingImportedAlert = false
@@ -68,14 +73,30 @@ class ShareViewController: SLComposeServiceViewController {
                 if isAudioFile(attachment) {
                     print("🎵 Detected audio file at attachment \(itemIndex).\(attachmentIndex)")
                     group.enter()
-                    copyAudioFile(attachment) {
-                        group.leave()
+                    attachmentWorkQueue.async { [weak self] in
+                        guard let self else {
+                            group.leave()
+                            return
+                        }
+                        self.attachmentSemaphore.wait()
+                        self.copyAudioFile(attachment) {
+                            self.attachmentSemaphore.signal()
+                            group.leave()
+                        }
                     }
                 } else if isFolder(attachment) {
                     print("📁 Detected folder at attachment \(itemIndex).\(attachmentIndex)")
                     group.enter()
-                    processFolderContents(attachment) {
-                        group.leave()
+                    attachmentWorkQueue.async { [weak self] in
+                        guard let self else {
+                            group.leave()
+                            return
+                        }
+                        self.attachmentSemaphore.wait()
+                        self.processFolderContents(attachment) {
+                            self.attachmentSemaphore.signal()
+                            group.leave()
+                        }
                     }
                 } else {
                     print("❓ Unknown attachment type at \(itemIndex).\(attachmentIndex)")
@@ -84,6 +105,7 @@ class ShareViewController: SLComposeServiceViewController {
         }
 
         group.notify(queue: .main) { [weak self] in
+            self?.flushPendingSharedEntries()
             print("✅ All attachments processed, completing request")
             self?.isProcessingAttachments = false
             self?.completeRequest()
@@ -290,7 +312,7 @@ class ShareViewController: SLComposeServiceViewController {
 
                         // Start accessing security-scoped resource for the individual file
                         let fileAccessing = itemURL.startAccessingSecurityScopedResource()
-                        storeSharedURL(itemURL)
+                        storeSharedURL(itemURL, includeFolderContext: true)
                         if fileAccessing {
                             itemURL.stopAccessingSecurityScopedResource()
                         }
@@ -315,7 +337,7 @@ class ShareViewController: SLComposeServiceViewController {
         storeSharedURL(sourceURL)
     }
 
-    private func storeSharedURL(_ url: URL) {
+    private func storeSharedURL(_ url: URL, includeFolderContext: Bool = false) {
         print("💾 Attempting to store shared URL: \(url.lastPathComponent)")
 
         // Reject network URLs
@@ -329,60 +351,67 @@ class ShareViewController: SLComposeServiceViewController {
             return
         }
 
-        guard let sharedContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.clq.Cosmos-Music-Player") else {
-            print("❌ Failed to get shared container URL")
-            return
-        }
-
-        print("📁 Shared container URL: \(sharedContainer.path)")
-
-        let sharedDataURL = sharedContainer.appendingPathComponent("SharedAudioFiles.plist")
-        print("💾 Shared data URL: \(sharedDataURL.path)")
-
         do {
             // Create bookmark data for security-scoped access
             let bookmarkData = try url.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
 
-            // NSItemProvider completion handlers may arrive concurrently. Keep
-            // the plist read/append/write and the success counter in one
-            // critical section so sibling attachments cannot overwrite one
-            // another (or race a folder attachment's serial enumeration).
-            sharedFilesLock.lock()
-            defer { sharedFilesLock.unlock() }
-
-            // Load existing shared files or create new array
-            var sharedFiles: [[String: Data]] = []
-            if FileManager.default.fileExists(atPath: sharedDataURL.path) {
-                print("📄 Existing plist found, loading...")
-                if let data = try? Data(contentsOf: sharedDataURL),
-                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [[String: Data]] {
-                    sharedFiles = plist
-                    print("📄 Loaded \(sharedFiles.count) existing entries")
-                }
-            } else {
-                print("📄 No existing plist, creating new one")
-            }
-
-            // Add new file info with folder path for playlist creation
-            let parentFolder = url.deletingLastPathComponent()
-            let fileInfo: [String: Data] = [
+            // Buffer entries in memory and flush SharedAudioFiles.plist once
+            // when all attachments finish, avoiding O(N^2) XML rewrites inside
+            // the 120 MB Share Extension memory cap.
+            // Only attach folder metadata when the user explicitly shared a
+            // folder — single shared files often live in system/temp folders
+            // (Inbox, Downloads, UUIDs) that should not spawn playlists (#130).
+            var fileInfo: [String: Data] = [
                 "url": url.absoluteString.data(using: .utf8) ?? Data(),
                 "bookmark": bookmarkData,
-                "filename": url.lastPathComponent.data(using: .utf8) ?? Data(),
-                "folderPath": parentFolder.path.data(using: .utf8) ?? Data(),
-                "folderName": parentFolder.lastPathComponent.data(using: .utf8) ?? Data()
+                "filename": url.lastPathComponent.data(using: .utf8) ?? Data()
             ]
-            sharedFiles.append(fileInfo)
-            print("➕ Added new file entry, total entries: \(sharedFiles.count)")
+            if includeFolderContext {
+                let parentFolder = url.deletingLastPathComponent()
+                fileInfo["folderPath"] = parentFolder.path.data(using: .utf8) ?? Data()
+                fileInfo["folderName"] = parentFolder.lastPathComponent.data(using: .utf8) ?? Data()
+            }
 
-            // Save updated list
-            let plistData = try PropertyListSerialization.data(fromPropertyList: sharedFiles, format: .xml, options: 0)
-            try plistData.write(to: sharedDataURL, options: .atomic)
-
-            print("✅ Successfully stored shared audio file reference: \(url.lastPathComponent)")
+            sharedFilesLock.lock()
+            pendingSharedEntries.append(fileInfo)
             importedFileCount += 1
+            sharedFilesLock.unlock()
+
+            print("✅ Buffered shared audio file reference: \(url.lastPathComponent)")
         } catch {
             print("❌ Failed to store shared audio file reference: \(error)")
+        }
+    }
+
+    private func flushPendingSharedEntries() {
+        sharedFilesLock.lock()
+        let newEntries = pendingSharedEntries
+        pendingSharedEntries.removeAll()
+        sharedFilesLock.unlock()
+
+        guard !newEntries.isEmpty else { return }
+
+        guard let sharedContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.dev.clq.Cosmos-Music-Player") else {
+            print("❌ Failed to get shared container URL during flush")
+            return
+        }
+
+        let sharedDataURL = sharedContainer.appendingPathComponent("SharedAudioFiles.plist")
+
+        do {
+            var sharedFiles: [[String: Data]] = []
+            if FileManager.default.fileExists(atPath: sharedDataURL.path),
+               let data = try? Data(contentsOf: sharedDataURL),
+               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [[String: Data]] {
+                sharedFiles = plist
+            }
+
+            sharedFiles.append(contentsOf: newEntries)
+            let plistData = try PropertyListSerialization.data(fromPropertyList: sharedFiles, format: .xml, options: 0)
+            try plistData.write(to: sharedDataURL, options: .atomic)
+            print("✅ Flushed \(newEntries.count) shared audio file reference(s) (total: \(sharedFiles.count))")
+        } catch {
+            print("❌ Failed to flush shared audio file references: \(error)")
         }
     }
 

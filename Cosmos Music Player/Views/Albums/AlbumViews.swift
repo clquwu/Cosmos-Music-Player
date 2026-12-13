@@ -311,13 +311,13 @@ struct AlbumDetailScreen: View {
         album.artistId != nil || !(album.albumArtist ?? "").isEmpty
     }
 
-    /// "2019 · 12 songs · 48 min"
     private var detailLine: String {
-        var parts: [String] = []
-        if let year = album.year, year > 0 { parts.append(String(year)) }
-        parts.append(Localized.songsCountOnly(filteredAlbumTracks.count))
-        if let length = DurationFormatter.totalLength(of: filteredAlbumTracks) { parts.append(length) }
-        return parts.joined(separator: " · ")
+        var tags: [String] = []
+        if let genre = albumTracks.lazy.compactMap(\.genre).first, !genre.isEmpty { tags.append(genre) }
+        if let year = album.year ?? albumTracks.first?.year, year > 0 { tags.append(String(year)) }
+        var stats = [Localized.songsCountOnly(filteredAlbumTracks.count)]
+        if let length = DurationFormatter.totalLength(of: filteredAlbumTracks) { stats.append(length) }
+        return (tags + stats).joined(separator: " · ")
     }
 
     /// Identity for the rows' Equatable check - see
@@ -337,10 +337,14 @@ struct AlbumDetailScreen: View {
                     AppRouter.shared.openArtist(id: album.artistId, name: albumArtist)
                 } : nil,
                 detail: detailLine,
+                albumLayout: true,
                 isPlayDisabled: filteredAlbumTracks.isEmpty,
                 onPlay: {
                     if let first = filteredAlbumTracks.first {
                         Task {
+                            if let albumId = album.id {
+                                ListeningHistory.shared.recordPlayContext(.album(id: albumId), tracks: filteredAlbumTracks)
+                            }
                             await playerEngine.playTrack(first, queue: filteredAlbumTracks)
                         }
                     }
@@ -349,11 +353,15 @@ struct AlbumDetailScreen: View {
                     guard !filteredAlbumTracks.isEmpty else { return }
                     let shuffled = filteredAlbumTracks.shuffled()
                     Task {
+                        if let albumId = album.id {
+                            ListeningHistory.shared.recordPlayContext(.album(id: albumId), tracks: shuffled)
+                        }
                         await playerEngine.playTrack(shuffled[0], queue: shuffled)
                     }
                 }
             ) {
                 ArtworkView(image: artworkImage, cornerRadius: Design.Radius.artwork, placeholderSymbol: "opticaldisc")
+                    .overlay { AlbumPlaybackRing(id: album.id) }
             }
         } rows: {
             ForEach(groupedByDisc, id: \.discNumber) { disc in
@@ -387,6 +395,9 @@ struct AlbumDetailScreen: View {
                                     toggleSelection(track)
                                 } else {
                                     Task {
+                                        if let albumId = album.id {
+                                            ListeningHistory.shared.recordPlayContext(.album(id: albumId), tracks: filteredAlbumTracks)
+                                        }
                                         await playerEngine.playTrack(track, queue: filteredAlbumTracks)
                                     }
                                 }
@@ -513,6 +524,20 @@ struct ArtistDetailScreenWrapper: View {
         } catch {
             print("Failed to load artist: \(error)")
             artist = Artist(id: nil, name: artistName)
+        }
+    }
+}
+
+private struct AlbumPlaybackRing: View {
+    let id: Int64?
+    @ObservedObject private var engine = PlayerEngine.shared
+    @ObservedObject private var theme = ThemeStore.shared
+
+    var body: some View {
+        if let id, engine.currentTrack?.albumId == id {
+            RoundedRectangle(cornerRadius: Design.Radius.artwork, style: .continuous)
+                .strokeBorder(theme.accent, lineWidth: 2)
+                .allowsHitTesting(false)
         }
     }
 }

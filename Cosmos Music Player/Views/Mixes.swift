@@ -2469,6 +2469,16 @@ struct SeededGenerator: RandomNumberGenerator {
 final class MixStore: ObservableObject {
     static let shared = MixStore()
 
+    /// Whether Cosmos builds and offers mixes (Made for You, Rediscover,
+    /// Song Mix and Playlist Mix) along with their background analysis.
+    /// On by default; stored on its own key so views can observe it with
+    /// `@AppStorage` without decoding `DeleteSettings` on every row.
+    nonisolated static let mixesEnabledKey = "cosmos.mixesEnabled"
+
+    nonisolated static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: mixesEnabledKey) as? Bool ?? true
+    }
+
     @Published private(set) var madeForYou: [Mix] = []
     @Published private(set) var moments: [Mix] = []
     /// The listening modes found at the last build, active and faded.
@@ -2549,6 +2559,41 @@ final class MixStore: ObservableObject {
         if let url = Self.snapshotURL { try? FileManager.default.removeItem(at: url) }
     }
 
+    /// Applies a change to the Mixes setting: turning it off cancels any mix
+    /// work in flight, clears the shelves, stops background audio analysis and
+    /// drops mixes from Siri; turning it back on lets analysis resume while
+    /// Home rebuilds the shelves.
+    func setEnabled(_ enabled: Bool) {
+        if enabled {
+            AudioAnalysisScheduler.shared.trickleIfIdle()
+        } else {
+            clearForDisabled()
+            AudioAnalysisScheduler.shared.stop()
+            SiriLibraryDonations.shared.clearMixIndex()
+        }
+    }
+
+    private func clearForDisabled() {
+        buildTask?.cancel()
+        buildTask = nil
+        pendingRebuild = nil
+        namingTask?.cancel()
+        namingTask = nil
+        curationTask?.cancel()
+        curationTask = nil
+        refineTask?.cancel()
+        refineTask = nil
+        profilingTask?.cancel()
+        profilingTask = nil
+        mixPlayTask?.cancel()
+        mixPlayTask = nil
+        resetRadioFeedback()
+        if !madeForYou.isEmpty { madeForYou = [] }
+        if !moments.isEmpty { moments = [] }
+        if !modes.isEmpty { modes = [] }
+        taste = nil
+    }
+
     /// Brings the mixes up to date - which usually means keeping them.
     ///
     /// A mix is a promise: once made, it stays as it is, so playing one does
@@ -2557,6 +2602,10 @@ final class MixStore: ObservableObject {
     /// removed from the library, a good deal of new listening, or a shift in
     /// the artists played most this month.
     func rebuild(tracks: [Track]) {
+        guard Self.isEnabled else {
+            clearForDisabled()
+            return
+        }
         // An empty list here is the library not loaded yet - Home's first
         // pass at launch runs before it is read - far more often than an
         // emptied library, and Home shows no mixes without songs anyway.
@@ -2631,6 +2680,7 @@ final class MixStore: ObservableObject {
             }.value
             guard let self else { return }
             self.buildTask = nil
+            guard !Task.isCancelled, Self.isEnabled else { return }
             MixLessons.remember(result.2)
             self.madeForYou = self.applyingCachedNames(self.curatedOrder(result.0.mixes))
             self.moments = result.1
@@ -2739,6 +2789,7 @@ final class MixStore: ObservableObject {
     /// without modes, the time-of-day mix; else the first Made for You mix.
     /// Deterministic, no Apple Intelligence involved.
     func mixForMoment(dayPart requested: Int?) async -> Mix? {
+        guard Self.isEnabled else { return nil }
         let now = Date()
         let calendar = Calendar.current
         let part = requested ?? MixEngine.dayPart(of: now, calendar: calendar)
@@ -2854,6 +2905,7 @@ final class MixStore: ObservableObject {
     /// nothing to add to the seed.
     @discardableResult
     func playSongMix(from seed: Track, requiresCompanions: Bool = false) async -> MixPlayOutcome {
+        guard Self.isEnabled else { return .superseded }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         // Taken now, before the build: "the seed just ended" only means
         // something if it was playing when the mix was asked for. A queue row
@@ -2916,6 +2968,7 @@ final class MixStore: ObservableObject {
 
     /// Plays a mix grown from a whole playlist (`MixEngine.playlistMix`).
     func playPlaylistMix(playlistId: Int64) {
+        guard Self.isEnabled else { return }
         let ids = ((try? DatabaseManager.shared.getPlaylistItems(playlistId: playlistId)) ?? []).map(\.trackStableId)
         let seeds = (try? DatabaseManager.shared.getTracksByStableIdsPreservingOrder(ids)) ?? []
         guard !seeds.isEmpty else { return }
@@ -2927,7 +2980,7 @@ final class MixStore: ObservableObject {
     /// so its skips steer it like a song mix's and its listens are counted.
     /// Superseded like a song mix (see `startMixPlay`).
     func playMix(seeds: [Track], source: String, description: String? = nil) {
-        guard !seeds.isEmpty else { return }
+        guard Self.isEnabled, !seeds.isEmpty else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         _ = startMixPlay { stillWanted in
             let engine = await self.makeEngineOffMain()
@@ -2957,7 +3010,7 @@ final class MixStore: ObservableObject {
     /// and the one up next, stay as they are.
     private func refineUpcoming(source: String, description: String, queue: [Track], spares: [Track]) {
         refineTask?.cancel()
-        guard !spares.isEmpty, queue.count > 4, TasteCurator.deviceAllows, TasteCurator.isAvailable else { return }
+        guard Self.isEnabled, !spares.isEmpty, queue.count > 4, TasteCurator.deviceAllows, TasteCurator.isAvailable else { return }
         let pool = Array(queue.dropFirst(2)) + spares
         let keep = queue.count - 2
         let names = (try? DatabaseManager.shared.getArtistDisplayNames(
@@ -3037,6 +3090,7 @@ final class MixStore: ObservableObject {
     /// Asks the on-device model to name the mixes that have no name yet.
     private func nameUnnamedMixes() {
         namingTask?.cancel()
+        guard Self.isEnabled else { return }
         // Mode mixes are named with today's curation (`curateModes`).
         let pending = madeForYou.filter { mix in
             !mix.id.hasPrefix("mode-") && (mix.naming.map { MixNamer.cached(for: $0.key) == nil } ?? false)
@@ -3068,6 +3122,7 @@ final class MixStore: ObservableObject {
     /// Low Power Mode or hot, after launch has settled. Without it, the
     /// mixes keep the app's own order, names and lines.
     private func curateModes() {
+        guard Self.isEnabled else { return }
         let today = Int(MixEngine.daySeed(Date()))
         let modeMixes = madeForYou.filter { $0.id.hasPrefix("mode-") }
         guard curationTask == nil, curation?.day != today, !modeMixes.isEmpty,
@@ -3121,7 +3176,7 @@ final class MixStore: ObservableObject {
     /// The first mode mix's songs, chosen by the model from its shortlist
     /// of 60 - indices only, checked - and ordered to flow again.
     private func rerankTopMode() async {
-        guard let mix = madeForYou.first(where: { $0.id.hasPrefix("mode-") }),
+        guard Self.isEnabled, let mix = madeForYou.first(where: { $0.id.hasPrefix("mode-") }),
               let shortlist = snapshot?.shortlists?[mix.id], shortlist.count > mix.trackIds.count,
               LocalModelBudget.spend() else { return }
         let database = DatabaseManager.shared
@@ -3201,6 +3256,7 @@ final class MixStore: ObservableObject {
     /// on-device model, most-played first, a few batches per launch; the
     /// mixes are rebuilt once when that taught the app something.
     private func profileUntaggedArtists(tracks: [Track], artistNames: [Int64: String], albumTitles: [Int64: String]) {
+        guard Self.isEnabled else { return }
         let today = String(MixEngine.daySeed(Date()))
         guard profilingTask == nil, lastProfilingDay != today, LocalModelBudget.allowsBackgroundWork else { return }
         var tagged = Set<Int64>()
@@ -3254,6 +3310,10 @@ final class MixStore: ObservableObject {
     /// of the mix from its seed, minus what has played. A song heard to the
     /// end brings one more by that artist a little closer.
     func radioListened(_ event: ListeningLog.Event) {
+        guard Self.isEnabled else {
+            resetRadioFeedback()
+            return
+        }
         guard let source = event.source, source.hasPrefix("radio:") else { return }
         // The song ends because the listener left the mix (tapped an album
         // within 30 s): that is not a thumbs-down, and the queue now playing
@@ -3290,6 +3350,7 @@ final class MixStore: ObservableObject {
     /// Rebuilds what is left of a song mix from its seed, leaving out every
     /// song already played or queued before the current point.
     private func refillRadio(seedId: String) {
+        guard Self.isEnabled else { return }
         radioSkipsInRow = 0
         radioRefillTask?.cancel()
         refineTask?.cancel()
@@ -3474,7 +3535,64 @@ struct MixCover: View {
     }
 }
 
-/// A mix on a shelf: its cover, a play button, and what it is.
+/// A static ribbon of light shared by Home shortcuts and mixes.
+struct AirRibbon: View {
+    let colors: [Color]
+
+    var body: some View {
+        LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+            .overlay {
+                Canvas { context, size in
+                    var path = Path()
+                    path.move(to: CGPoint(x: -10, y: size.height))
+                    path.addCurve(to: CGPoint(x: size.width + 10, y: 0),
+                                  control1: CGPoint(x: size.width * 0.4, y: size.height * 1.15),
+                                  control2: CGPoint(x: size.width * 0.7, y: 0))
+                    for width in [44, 30, 18, 8, 1] {
+                        context.stroke(path, with: .color(.white.opacity(0.065)), lineWidth: CGFloat(width))
+                    }
+                }
+            }
+            .overlay(Color.black.opacity(0.18))
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .accessibilityHidden(true)
+    }
+}
+
+struct MixRibbonCard: View {
+    let mix: Mix
+
+    private var caption: String {
+        if let styles = mix.naming?.styles, !styles.isEmpty {
+            return styles.prefix(2).joined(separator: " · ")
+        }
+        return mix.subtitle.components(separatedBy: " · ").first ?? mix.subtitle
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            NavigationLink(value: LibraryRoute.mix(id: mix.id)) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mix.title).font(.subheadline.bold()).minimumScaleFactor(0.8)
+                    Text(caption).font(.caption).foregroundStyle(.white.opacity(0.85))
+                }
+                .lineLimit(1)
+                .padding(.leading, 12)
+                .frame(maxWidth: .infinity, minHeight: 68, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            TilePlayButton(size: 28) { MixStore.shared.play(mix) }
+                .accessibilityLabel(Localized.play + " " + mix.title)
+        }
+        .buttonStyle(PressableButtonStyle())
+        .foregroundStyle(.white)
+        .background(AirRibbon(colors: [
+            Color(hue: mix.hue, saturation: 0.7, brightness: 0.38),
+            Color(hue: (mix.hue + 0.08).truncatingRemainder(dividingBy: 1), saturation: 0.65, brightness: 0.67)
+        ]))
+    }
+}
+
 struct MixTile: View {
     let mix: Mix
     var width: CGFloat = 160

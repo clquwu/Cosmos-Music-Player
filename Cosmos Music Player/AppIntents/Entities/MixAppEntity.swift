@@ -59,6 +59,7 @@ struct MixAppEntity: AppEntity {
 struct MixAppEntityQuery: EntityStringQuery {
     @MainActor
     private func all() async -> [MixAppEntity] {
+        guard MixStore.isEnabled else { return [] }
         await CosmosSiriActions.ensureMixesLoaded(timeout: 1.5)
         return MixAppEntity.shelves + CosmosSiriActions.allMixes().map { MixAppEntity(mix: $0.mix, shelf: $0.shelf) }
     }
@@ -84,6 +85,7 @@ struct MixAppEntityQuery: EntityStringQuery {
     /// updateAppShortcutParameters(), which runs at launch and after scans.
     @MainActor
     func suggestedEntities() async throws -> [MixAppEntity] {
-        MixAppEntity.shelves + CosmosSiriActions.allMixes().map { MixAppEntity(mix: $0.mix, shelf: $0.shelf) }
+        guard MixStore.isEnabled else { return [] }
+        return MixAppEntity.shelves + CosmosSiriActions.allMixes().map { MixAppEntity(mix: $0.mix, shelf: $0.shelf) }
     }
 }

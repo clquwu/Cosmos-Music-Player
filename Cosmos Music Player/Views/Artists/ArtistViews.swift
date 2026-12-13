@@ -141,6 +141,7 @@ struct ArtistDetailScreen: View {
     @State private var artistImage: UIImage?
     @State private var showFullProfile = false
     @State private var settings = DeleteSettings.load()
+    @AppStorage(HybridMusicAPIService.fetchArtistInfoKey) private var fetchArtistInfo = true
     @State private var isBulkMode = false
     @State private var selectedTracks: Set<String> = []
     /// Loaded once per appearance and library change. This was a computed
@@ -179,7 +180,11 @@ struct ArtistDetailScreen: View {
     }
 
     private var hasRichHeader: Bool {
-        unifiedArtist != nil && !isLoading
+        fetchArtistInfo && unifiedArtist != nil && !isLoading
+    }
+
+    private var representativeArtworkTrack: Track? {
+        loadedTracks.first(where: \.hasArtwork) ?? loadedTracks.first ?? artworkTrackByAlbum.values.first
     }
 
     private var rowContextIdentity: String {
@@ -192,7 +197,7 @@ struct ArtistDetailScreen: View {
         List {
             Section {
                 Group {
-                    if let unifiedArtist, !isLoading {
+                    if fetchArtistInfo, let unifiedArtist, !isLoading {
                         richHeader(unifiedArtist)
                     } else {
                         simpleHeader
@@ -293,6 +298,15 @@ struct ArtistDetailScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
             settings = DeleteSettings.load()
         }
+        .onChange(of: fetchArtistInfo) { _, enabled in
+            if !enabled {
+                unifiedArtist = nil
+                artistImage = nil
+                isLoading = false
+            } else {
+                loadArtistData()
+            }
+        }
     }
 
     private func toggleSelection(_ track: Track) {
@@ -365,10 +379,7 @@ struct ArtistDetailScreen: View {
                 }
 
             VStack(alignment: .leading, spacing: Design.Spacing.l) {
-                // A photo credit alone still needs somewhere to be shown.
-                if !unifiedArtist.profile.isEmpty || unifiedArtist.imagePageURL != nil {
-                    profileSection(unifiedArtist)
-                }
+                profileSection(unifiedArtist)
 
                 // The width they have on an album page; screen-wide on
                 // iPad they were two long bars.
@@ -383,7 +394,7 @@ struct ArtistDetailScreen: View {
 
     private var simpleHeader: some View {
         VStack(spacing: Design.Spacing.l) {
-            ArtistAvatar(name: artist.name, artworkTrack: loadedTracks.first)
+            ArtistAvatar(name: artist.name, artworkTrack: representativeArtworkTrack)
                 .frame(width: 160, height: 160)
                 .shadow(color: .black.opacity(0.2), radius: 14, y: 8)
                 .overlay {
@@ -407,8 +418,10 @@ struct ArtistDetailScreen: View {
     }
 
     private func profileSection(_ unifiedArtist: UnifiedArtist) -> some View {
-        VStack(alignment: .leading, spacing: Design.Spacing.s) {
-            if !unifiedArtist.profile.isEmpty {
+        let hasProfileText = !unifiedArtist.profile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: Design.Spacing.s) {
+            if hasProfileText {
                 // Expanded, an on-device summary gives way to the full text
                 // it was made from.
                 Text(showFullProfile ? (unifiedArtist.fullBio ?? unifiedArtist.profile) : unifiedArtist.profile)
@@ -426,7 +439,7 @@ struct ArtistDetailScreen: View {
                 bioCredit(unifiedArtist)
             }
 
-            if showFullProfile || unifiedArtist.profile.isEmpty {
+            if showFullProfile || !hasProfileText {
                 VStack(alignment: .leading, spacing: Design.Spacing.s) {
                     if let photoCredit = photoCredit(unifiedArtist) {
                         photoCredit
@@ -447,7 +460,8 @@ struct ArtistDetailScreen: View {
                         }
                     }
 
-                    // Show "Wrong artist?" button in expanded profile
+                    // Show "Wrong artist?" button when expanded or when there is
+                    // no bio text to tap to expand.
                     Button {
                         Task {
                             await searchAlternativeArtistAutomatically()
@@ -459,7 +473,7 @@ struct ArtistDetailScreen: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.top, Design.Spacing.xs)
+                .padding(.top, hasProfileText ? Design.Spacing.xs : 0)
             }
         }
     }
@@ -572,13 +586,17 @@ struct ArtistDetailScreen: View {
     }
 
     private func loadArtistData() {
-        guard unifiedArtist == nil && !isLoading else { return }
+        guard fetchArtistInfo, unifiedArtist == nil, !isLoading else { return }
         isLoading = true
         Task { @MainActor in
             do {
                 // The library's album titles tell namesakes apart.
                 let albumHints = artistAlbums.map(\.title)
                 let fetchedArtist = try await HybridMusicAPIService.shared.searchArtist(name: artist.name, albumHints: albumHints)
+                guard self.fetchArtistInfo else {
+                    self.isLoading = false
+                    return
+                }
                 self.unifiedArtist = fetchedArtist
                 self.isLoading = false
                 if let fetchedArtist = fetchedArtist {
@@ -596,20 +614,26 @@ struct ArtistDetailScreen: View {
     /// shorten the bio. The page already shows the result above, so this
     /// only ever replaces it in place, and does nothing without the model.
     private func refineArtistData(_ current: UnifiedArtist, albumHints: [String]) async {
+        guard fetchArtistInfo else { return }
         guard let refined = await HybridMusicAPIService.shared.refineWithOnDeviceModel(
             name: artist.name, artist: current, albumHints: albumHints, userInitiated: true
         ) else { return }
-        // "Wrong artist?" may have replaced the artist in the meantime.
-        guard unifiedArtist?.id == current.id, unifiedArtist?.musicBrainzID == current.musicBrainzID else { return }
+        // "Wrong artist?" or disabling artist info may have changed state in the meantime.
+        guard fetchArtistInfo, unifiedArtist?.id == current.id, unifiedArtist?.musicBrainzID == current.musicBrainzID else { return }
         let photoChanged = refined.images.first?.url != current.images.first?.url
         withAnimation(.easeInOut(duration: 0.3)) { unifiedArtist = refined }
         if photoChanged {
             artistImage = nil
-            await loadArtistImage(from: refined.images)
+            if refined.images.isEmpty {
+                await ArtistPhotoStore.shared.remove(for: artist.name)
+            } else {
+                await loadArtistImage(from: refined.images)
+            }
         }
     }
 
     private func searchAlternativeArtistAutomatically() async {
+        guard fetchArtistInfo else { return }
         isLoading = true
 
         Task { @MainActor in
@@ -627,10 +651,19 @@ struct ArtistDetailScreen: View {
                     fetchedArtist = try await HybridMusicAPIService.shared.searchSimilarArtist(originalName: artist.name, current: current)
                 }
 
+                guard self.fetchArtistInfo else {
+                    self.isLoading = false
+                    return
+                }
+
                 if let fetchedArtist = fetchedArtist {
                     self.unifiedArtist = fetchedArtist
                     self.artistImage = nil // Clear old image
-                    await loadArtistImage(from: fetchedArtist.images)
+                    if fetchedArtist.images.isEmpty {
+                        await ArtistPhotoStore.shared.remove(for: artist.name)
+                    } else {
+                        await loadArtistImage(from: fetchedArtist.images)
+                    }
                     print("✅ Found alternative artist: \(fetchedArtist.name) from \(fetchedArtist.source.rawValue)")
                 } else {
                     print("❌ No alternative artist found with different source or similar names")
@@ -645,6 +678,7 @@ struct ArtistDetailScreen: View {
     }
 
     private func loadArtistImage(from images: [UnifiedImage]) async {
+        guard fetchArtistInfo else { return }
         let sortedImages = images.sorted { a, b in
             let aSize = (a.width ?? 0) * (a.height ?? 0)
             let bSize = (b.width ?? 0) * (b.height ?? 0)
@@ -653,6 +687,7 @@ struct ArtistDetailScreen: View {
         guard let best = sortedImages.first, let url = URL(string: best.url) else { return }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
+            guard fetchArtistInfo else { return }
             if let img = UIImage(data: data) {
                 await MainActor.run { self.artistImage = img }
                 // So Search and the lists show the same photo.

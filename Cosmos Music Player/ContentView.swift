@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var showTutorial = false
     @State private var showPlaylistManagement = false
     @State private var showSettings = false
+    @State private var showEqualizer = false
     @State private var settings = DeleteSettings.load()
 
     var body: some View {
@@ -33,7 +34,8 @@ struct ContentView: View {
                 appCoordinator: appCoordinator,
                 showTutorial: $showTutorial,
                 showPlaylistManagement: $showPlaylistManagement,
-                showSettings: $showSettings
+                showSettings: $showSettings,
+                showEqualizer: $showEqualizer
             ))
             // Not before the tutorial is done: a first launch has enough to read.
             .modifier(SupportPromptModifier(
@@ -45,6 +47,7 @@ struct ContentView: View {
         RootTabView(
             tracks: tracks,
             showSettings: $showSettings,
+            showEqualizer: $showEqualizer,
             onRefresh: performRefresh,
             onManualSync: performManualSync
         )
@@ -136,6 +139,31 @@ struct LifecycleModifier: ViewModifier {
     let onRefresh: @Sendable () async -> Void
     let onScanProgress: @Sendable () async -> Void
     @State private var hasPendingIndexRefresh = false
+    @State private var hasPendingLiveTrackRefresh = false
+    @State private var liveTrackRefreshTask: Task<Void, Never>?
+
+    /// Coalesces live `"TrackFound"` notifications that arrive outside an
+    /// active scan (for example, 200 cloud-only songs landing one by one via
+    /// NSMetadataQuery updates) so we never trigger 200 back-to-back full
+    /// library reloads.
+    private func scheduleLiveTrackRefresh() {
+        hasPendingLiveTrackRefresh = true
+        guard liveTrackRefreshTask == nil else { return }
+        liveTrackRefreshTask = Task { @MainActor in
+            while hasPendingLiveTrackRefresh {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled else { break }
+                guard UIApplication.shared.applicationState != .background else {
+                    break
+                }
+                if hasPendingLiveTrackRefresh {
+                    hasPendingLiveTrackRefresh = false
+                    await onScanProgress()
+                }
+            }
+            liveTrackRefreshTask = nil
+        }
+    }
 
     /// How often a running scan shows the songs it has found: every 2 s for
     /// a small library, up to every 10 s from 10,000 songs. Each update hands
@@ -169,7 +197,7 @@ struct LifecycleModifier: ViewModifier {
                 if libraryIndexer.isIndexing {
                     hasPendingIndexRefresh = true
                 } else {
-                    Task { await onRefresh() }
+                    scheduleLiveTrackRefresh()
                 }
             }
             .onChange(of: libraryIndexer.isIndexing) { _, isIndexing in
@@ -190,6 +218,11 @@ struct LifecycleModifier: ViewModifier {
                     refreshTimer = nil
                     hasPendingIndexRefresh = false
                     Task { await onRefresh() }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                if hasPendingLiveTrackRefresh && !libraryIndexer.isIndexing {
+                    scheduleLiveTrackRefresh()
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
@@ -222,6 +255,7 @@ struct SheetModifier: ViewModifier {
     @Binding var showTutorial: Bool
     @Binding var showPlaylistManagement: Bool
     @Binding var showSettings: Bool
+    @Binding var showEqualizer: Bool
     @State private var settings = DeleteSettings.load()
 
     func body(content: Content) -> some View {
@@ -238,6 +272,11 @@ struct SheetModifier: ViewModifier {
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView()
+                    .accentColor(settings.backgroundColorChoice.color)
+            }
+            .sheet(isPresented: $showEqualizer) {
+                EQSettingsSheet()
+                    .tint(settings.backgroundColorChoice.color)
                     .accentColor(settings.backgroundColorChoice.color)
             }
             .alert(Localized.libraryOutOfSync, isPresented: .init(

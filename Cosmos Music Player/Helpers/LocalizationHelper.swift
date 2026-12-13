@@ -185,6 +185,10 @@ struct Localized {
     static let queueFullListFromSearchDescription = "queue_full_list_from_search_description".localized
     static let splitArtistsOnComma = "split_artists_on_comma".localized
     static let splitArtistsOnCommaDescription = "split_artists_on_comma_description".localized
+    static let fetchArtistInfo = "fetch_artist_info".localized
+    static let fetchArtistInfoDescription = "fetch_artist_info_description".localized
+    static let showMixes = "show_mixes".localized
+    static let showMixesDescription = "show_mixes_description".localized
     
     // MARK: - Liked Songs Actions
     static let addToLikedSongs = "add_to_liked_songs".localized
@@ -447,6 +451,14 @@ struct Localized {
     // MARK: - Lyrics
     static let lyrics = "lyrics".localized
     // MARK: - UI refresh
+    static let playbackSpeed = "playback_speed".localized
+    static let showPlaybackSpeedButton = "show_playback_speed_button".localized
+    static let playbackSpeedNormal = "playback_speed_normal".localized
+    static let playbackSpeedReset = "playback_speed_reset".localized
+    static let playbackSpeedSlower = "playback_speed_slower".localized
+    static let playbackSpeedFaster = "playback_speed_faster".localized
+    static let playbackSpeedSpokenFormat = "playback_speed_spoken_format".localized
+    static let playbackSpeedUnavailable = "playback_speed_unavailable".localized
     static let settingsPlayback = "settings_playback".localized
     static let settingsSiriHistory = "settings_siri_history".localized
     static let settingsAppearanceDetail = "settings_appearance_detail".localized
@@ -747,6 +759,15 @@ struct Localized {
     static let siriAllow = "siri_allow".localized
     static let siriOpenSettings = "siri_open_settings".localized
     static let siriDescription = "siri_desc".localized
+    static let interfaceStyle = "interface_style".localized
+    static let expressive = "style_expressive".localized
+    static let cleanStyle = "style_clean".localized
+    static let playerHalo = "player_bg_halo".localized
+    static let pinned = "air_pinned".localized
+    static let collections = "air_collections".localized
+    static let queuePosition = "queue_position".localized
+    static let expandPanel = "expand_panel".localized
+    static let collapsePanel = "collapse_panel".localized
     static let playerBackground = "player_background".localized
     static let playerBackgroundArtwork = "player_bg_artwork".localized
     static let playerBackgroundBlend = "player_bg_blend".localized
@@ -882,6 +903,41 @@ struct Localized {
     static let lyricsSearchAgain = "lyrics_search_again".localized
     static let lyricsChooseVersion = "lyrics_choose_version".localized
     static let lyricsSynced = "lyrics_synced".localized
+    static let lyricsSourceFormat = "lyrics_source_format".localized
+    static let lyricsSources = "lyrics_sources".localized
+    static let lyricsSourcesPriority = "lyrics_sources_priority".localized
+    static let lyricsSourcesFooter = "lyrics_sources_footer".localized
+    static let lyricsSourcesResetOrder = "lyrics_sources_reset_order".localized
+    static let lyricsClearCache = "lyrics_clear_cache".localized
+    static let lyricsClearCacheConfirm = "lyrics_clear_cache_confirm".localized
+    static let lyricsClearCacheMessage = "lyrics_clear_cache_message".localized
+    static let lyricsClearCacheFooter = "lyrics_clear_cache_footer".localized
+    static let lyricsSourceDescLrclib = "lyrics_source_desc_lrclib".localized
+    static let lyricsSourceDescLyricsPlus = "lyrics_source_desc_lyricsplus".localized
+    static let lyricsSourceDescLrcRed = "lyrics_source_desc_lrcred".localized
+    static let lyricsSourceDescUnison = "lyrics_source_desc_unison".localized
+    static let lyricsSourceDescNetease = "lyrics_source_desc_netease".localized
+    static let lyricsSourceDescQQMusic = "lyrics_source_desc_qqmusic".localized
+    static let lyricsSourceDescKugou = "lyrics_source_desc_kugou".localized
+
+    // MARK: - Storage & Cache
+    static let storageAndCache = "storage_and_cache".localized
+    static let settingsStorageDetail = "settings_storage_detail".localized
+    static let totalCachedData = "total_cached_data".localized
+    static let cacheCategories = "cache_categories".localized
+    static let cacheArtwork = "cache_artwork".localized
+    static let cacheArtworkDesc = "cache_artwork_desc".localized
+    static let cacheArtistPhotos = "cache_artist_photos".localized
+    static let cacheArtistPhotosDesc = "cache_artist_photos_desc".localized
+    static let cacheArtistMetadata = "cache_artist_metadata".localized
+    static let cacheArtistMetadataDesc = "cache_artist_metadata_desc".localized
+    static let cacheLyrics = "cache_lyrics".localized
+    static let cacheLyricsDesc = "cache_lyrics_desc".localized
+    static let cacheNetworkTemp = "cache_network_temp".localized
+    static let cacheNetworkTempDesc = "cache_network_temp_desc".localized
+    static let clearAllCaches = "clear_all_caches".localized
+    static let clearAllCachesMessage = "clear_all_caches_message".localized
+    static let cacheSafetyFooter = "cache_safety_footer".localized
 
     // MARK: - Bulk Selection
     static let select = "select".localized
@@ -891,6 +947,8 @@ struct Localized {
     static let removeFromLiked = "remove_from_liked".localized
     static let deleteFiles = "delete_files".localized
     static let deleteFilesConfirmation = "delete_files_confirmation".localized
+    static let remove = "remove".localized
+    static let removeFromLibrary = "remove_from_library".localized
 
     static func selectedCount(_ count: Int) -> String {
         "selected_count_plural".pluralized(count)
@@ -898,5 +956,13 @@ struct Localized {
 
     static func deleteFilesConfirmationMessage(_ count: Int) -> String {
         "delete_files_confirmation_message".pluralized(count)
+    }
+
+    static func removeFromLibraryConfirmation(_ fileName: String) -> String {
+        "remove_from_library_confirmation".localized(with: fileName)
+    }
+
+    static func removeFilesFromLibraryConfirmationMessage(_ count: Int) -> String {
+        "remove_files_from_library_confirmation_message".pluralized(count)
     }
 }

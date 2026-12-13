@@ -338,31 +338,39 @@ struct Cosmos_Music_PlayerApp: App {
             }
         }
 
-        // Opening in place grants temporary access. Save the bookmark before
-        // indexing so the row remains playable after this callback returns.
-        do {
-            await appCoordinator.databaseManager.waitForExternalBookmarkMigration()
-            let bookmarkData = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
-            let stableId = try LibraryIndexer.shared.generateStableId(for: url)
-            try await ExternalBookmarkStore.shared.store(bookmarkData, for: stableId)
-        } catch {
-            // The immediate import can still succeed under the active scope;
-            // keep the same graceful fallback as the document picker.
-            print("⚠️ Could not persist bookmark for opened document: \(error)")
+        // Files delivered by iOS "Open in Cosmos" / "Copy to Cosmos" land in
+        // the hidden Documents/Inbox drop-box. Move them into Documents/ first
+        // so they are visible in the Files app ("On My iPhone → Cosmos") and
+        // indexed at their permanent path.
+        let targetURL = LibraryIndexer.relocateInboxAudioFileIfNeeded(url)
+
+        // Opening in place outside Cosmos's own Documents grants temporary
+        // access; persist a security-scoped bookmark only for external files.
+        if !LibraryIndexer.isInsideAppDocuments(targetURL) {
+            do {
+                await appCoordinator.databaseManager.waitForExternalBookmarkMigration()
+                let bookmarkData = try targetURL.bookmarkData(
+                    options: .minimalBookmark,
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+                let stableId = try LibraryIndexer.shared.generateStableId(for: targetURL)
+                try await ExternalBookmarkStore.shared.store(bookmarkData, for: stableId)
+            } catch {
+                // The immediate import can still succeed under the active scope;
+                // keep the same graceful fallback as the document picker.
+                print("⚠️ Could not persist bookmark for opened document: \(error)")
+            }
         }
 
         let imported = await LibraryIndexer.shared.processExternalFile(
-            url,
+            targetURL,
             allowExcludedReimport: true
         )
         if imported {
-            print("✅ Imported opened document: \(url.lastPathComponent)")
+            print("✅ Imported opened document: \(targetURL.lastPathComponent)")
         } else {
-            print("ℹ️ Opened document was already present or could not be imported: \(url.lastPathComponent)")
+            print("ℹ️ Opened document was already present or could not be imported: \(targetURL.lastPathComponent)")
         }
     }
 

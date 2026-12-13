@@ -4,6 +4,7 @@ import UIKit
 import UIKit.UIGestureRecognizerSubclass
 
 enum ScreenType {
+    case home
     case library
     case albums
     case albumDetail
@@ -46,6 +47,8 @@ struct HaloLine: Equatable {
     /// The lines the screens have always used.
     init(for screen: ScreenType) {
         switch screen {
+        case .home:
+            self.init(start: UnitPoint(x: 0, y: 0.14), end: UnitPoint(x: 1, y: 0.72))
         case .library, .miniPlayer:
             self.init(start: .topLeading, end: UnitPoint(x: 1, y: 0.5))
         case .albums, .albumDetail, .playlists, .playlistDetail:
@@ -156,7 +159,7 @@ struct HaloBackground: View {
     /// Also still once nobody has touched the app for a while (see
     /// `HaloActivity`): an untouched screen - Home left open, the player
     /// watched while listening - drew it for nothing.
-    private var isPaused: Bool { scenePhase != .active || !isVisible || activity.isIdle }
+    private var isPaused: Bool { !activity.isAppActive || scenePhase != .active || !isVisible || activity.isIdle }
 
     /// The drift is a few points a second - under a point and a half per
     /// frame at 15 fps even on an iPad's short side, on a band blurred by
@@ -180,10 +183,12 @@ struct HaloBackground: View {
             if style != .none {
                 // A new colour - the next song's artwork - blends from the
                 // old one. (Cross-fading two halos dimmed through the middle.)
+                // Disabled while backgrounded/off-screen so background track
+                // changes never drive SwiftUI animations (issue #124).
                 InterpolatedColor(color ?? theme.accent) { color in
                     haloLayer(color)
                 }
-                .animation(.easeInOut(duration: 0.9), value: color ?? theme.accent)
+                .animation(activity.isAppActive && isVisible ? .easeInOut(duration: 0.9) : nil, value: color ?? theme.accent)
 
                 // Fine film grain: breaks up gradient banding and makes the glow
                 // read as light rather than a flat fill.
@@ -217,10 +222,24 @@ struct HaloBackground: View {
 
     private func haloLayer(_ color: Color) -> some View {
         GeometryReader { geometry in
-            if isStill {
-                HaloSilk(style: style, isMini: isMini, form: form, courseSeed: courseSeed, line: line, color: color, intensity: intensity, isDark: colorScheme == .dark, size: geometry.size, phase: 0)
+            if isStill || isPaused {
+                // Unmount TimelineView completely whenever motion is disabled,
+                // paused, hidden, idle, or backgrounded so SwiftUI cannot spin
+                // AttributeGraph in the background (issue #124).
+                HaloSilk(
+                    style: style,
+                    isMini: isMini,
+                    form: form,
+                    courseSeed: courseSeed,
+                    line: line,
+                    color: color,
+                    intensity: intensity,
+                    isDark: colorScheme == .dark,
+                    size: geometry.size,
+                    phase: isStill ? 0 : activity.driftTime(at: Date())
+                )
             } else {
-                TimelineView(.animation(minimumInterval: Self.frameInterval, paused: isPaused)) { context in
+                TimelineView(.animation(minimumInterval: Self.frameInterval)) { context in
                     // One event per drawn frame: Points of Interest then shows
                     // the halo's real frame rate, and that it stops when hidden.
                     let _ = Perf.event("Halo frame")
@@ -833,6 +852,10 @@ final class HaloActivity: ObservableObject {
     static let idleDelay: TimeInterval = 30
 
     @Published private(set) var isIdle = false
+    /// App-wide foreground/active state from UIApplication notifications.
+    /// Reliable even inside presented sheets/covers and multi-scene apps where
+    /// SwiftUI's `@Environment(\.scenePhase)` can lag or stay `.active`.
+    @Published private(set) var isAppActive: Bool = UIApplication.shared.applicationState == .active
     private var lastActivity = Date()
     private var idleSince: Date?
     /// Time spent idle so far, taken off the drift clock.
@@ -847,7 +870,37 @@ final class HaloActivity: ObservableObject {
             object: nil,
             queue: .main
         ) { _ in
-            Task { @MainActor in HaloActivity.shared.noteActivity() }
+            Task { @MainActor in HaloActivity.shared.handleDidBecomeActive() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in HaloActivity.shared.handleDidLeaveActive() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in HaloActivity.shared.handleDidLeaveActive() }
+        }
+    }
+
+    private func handleDidBecomeActive() {
+        isAppActive = true
+        noteActivity()
+    }
+
+    private func handleDidLeaveActive() {
+        if isAppActive {
+            isAppActive = false
+        }
+        idleTimer?.invalidate()
+        idleTimer = nil
+        if idleSince == nil {
+            idleSince = Date()
         }
     }
 
@@ -855,11 +908,14 @@ final class HaloActivity: ObservableObject {
     func noteActivity() {
         let now = Date()
         lastActivity = now
+        if let idleSince {
+            idleTotal += now.timeIntervalSince(idleSince)
+            self.idleSince = nil
+        }
         if isIdle {
-            if let idleSince { idleTotal += now.timeIntervalSince(idleSince) }
-            idleSince = nil
             isIdle = false
         }
+        guard isAppActive else { return }
         scheduleIdleCheck()
     }
 

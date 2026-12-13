@@ -338,7 +338,7 @@ class DiscogsAPIService: ObservableObject, @unchecked Sendable {
         
         do {
             let data = try JSONEncoder().encode(cached)
-            try data.write(to: fileURL)
+            try data.write(to: fileURL, options: .atomic)
             print("💾 Discogs: Cached artist data for: \(name)")
         } catch {
             print("❌ Discogs: Failed to cache artist data: \(error)")
@@ -381,6 +381,21 @@ class DiscogsAPIService: ObservableObject, @unchecked Sendable {
                 print("🗑️ Discogs: Removed \(removed) expired cache file(s)")
             }
         }.value
+    }
+
+    /// Clears all cached Discogs artist metadata from memory and disk (issue #133).
+    func clearAllCache() async {
+        cache.removeAllObjects()
+        let directory = cacheDirectory
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for fileURL in files {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }.value
+        print("🗑️ Discogs: Cleared all artist metadata cache")
     }
 }
 

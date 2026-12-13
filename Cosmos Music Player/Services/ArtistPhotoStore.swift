@@ -52,12 +52,40 @@ actor ArtistPhotoStore {
         missing.remove(key(for: name))
     }
 
+    /// Removes any saved photo for this artist (for example when a "Wrong
+    /// artist?" correction switches to a match that has no photo).
+    func remove(for name: String) {
+        let key = key(for: name)
+        memory.removeObject(forKey: key as NSString)
+        try? FileManager.default.removeItem(at: fileURL(for: name))
+        missing.remove(key)
+    }
+
+    /// Removes all cached artist photos from memory and disk (issue #133).
+    func clearAll() {
+        for task in inFlight.values {
+            task.cancel()
+        }
+        inFlight.removeAll()
+        memory.removeAllObjects()
+        missing.removeAll()
+
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            for fileURL in files {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
+        print("🗑️ Cleared all cached artist photos")
+    }
+
     /// The saved photo, or - when there is none yet - the one the artist page
     /// would show, looked up online (the same cached lookup) and saved.
     /// `artistId` gives the lookup the artist's album titles, as the page
     /// does: they tell namesakes apart, and the lookup it caches is the one
     /// the page will show later.
     func photo(for name: String, artistId: Int64?) async -> UIImage? {
+        guard HybridMusicAPIService.isFetchArtistInfoEnabled else { return nil }
         if let cached = cachedPhoto(for: name) { return cached }
         let key = key(for: name)
         guard !missing.contains(key) else { return nil }

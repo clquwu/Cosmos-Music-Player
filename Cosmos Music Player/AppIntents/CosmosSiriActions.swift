@@ -92,6 +92,7 @@ enum CosmosSiriActions {
     /// a stale one is rebuilt off the main thread (bounded wait).
     @discardableResult
     static func ensureMixesLoaded(timeout: Double = 4.5) async -> Bool {
+        guard MixStore.isEnabled else { return false }
         let store = MixStore.shared
         if !store.madeForYou.isEmpty || !store.moments.isEmpty { return true }
         let tracks = (try? await read { try $0.getAllTracks() }) ?? []
@@ -101,7 +102,8 @@ enum CosmosSiriActions {
     }
 
     static func allMixes() -> [(mix: Mix, shelf: MixShelf)] {
-        MixStore.shared.madeForYou.map { ($0, .madeForYou) } + MixStore.shared.moments.map { ($0, .rediscover) }
+        guard MixStore.isEnabled else { return [] }
+        return MixStore.shared.madeForYou.map { ($0, .madeForYou) } + MixStore.shared.moments.map { ($0, .rediscover) }
     }
 
     /// The mix whose title best matches a spoken name (accent-insensitive,
@@ -177,6 +179,7 @@ enum CosmosSiriActions {
     /// the day and the output playing now (`MixStore.mixForMoment`) - and
     /// returns it, or nil when there was nothing to play.
     static func playSomething(for moment: Moment) async -> Mix? {
+        guard MixStore.isEnabled else { return nil }
         // Building the mix can take a moment; a song or album chosen
         // meanwhile wins over it rather than being replaced. Taken before
         // loading the mixes, which can itself take seconds on a cold launch.
@@ -216,6 +219,7 @@ enum CosmosSiriActions {
     }
 
     private static func songRadio(seed: Track, requiresCompanions: Bool) async -> SongRadioResult {
+        guard MixStore.isEnabled else { return .noCompanions }
         await AppCoordinator.shared.prepareSiriAudioSession()
         // Awaited rather than inferred from the queue: a one-song mix, or
         // one rebuilding the queue already there, did start.

@@ -131,17 +131,48 @@ class CachedSpotifyArtistInfo: NSObject, Codable {
 
 // MARK: - Token Cache
 
-class SpotifyAccessToken {
+struct SpotifyAccessToken: Sendable {
     let token: String
     let expiresAt: Date
-    
+
     init(token: String, expiresIn: Int) {
         self.token = token
         self.expiresAt = Date().addingTimeInterval(TimeInterval(expiresIn - 60)) // Refresh 1 minute early
     }
-    
+
     var isExpired: Bool {
         return Date() >= expiresAt
+    }
+}
+
+/// Serializes access-token storage and coalesces concurrent refresh requests
+/// so parallel artist lookups never race on ARC retain/release of the token.
+private actor SpotifyTokenStore {
+    private var cachedToken: SpotifyAccessToken?
+    private var refreshTask: Task<SpotifyAccessToken, Error>?
+
+    func validToken(
+        fetch: @escaping @Sendable () async throws -> SpotifyAccessToken
+    ) async throws -> SpotifyAccessToken {
+        if let token = cachedToken, !token.isExpired {
+            return token
+        }
+        if let existing = refreshTask {
+            return try await existing.value
+        }
+        let task = Task {
+            try await fetch()
+        }
+        refreshTask = task
+        do {
+            let token = try await task.value
+            cachedToken = token
+            refreshTask = nil
+            return token
+        } catch {
+            refreshTask = nil
+            throw error
+        }
     }
 }
 
@@ -157,7 +188,7 @@ class SpotifyAPIService: ObservableObject, @unchecked Sendable {
     
     private let cache = NSCache<NSString, CachedSpotifyArtistInfo>()
     private let cacheDirectory: URL
-    private var accessToken: SpotifyAccessToken?
+    private let tokenStore = SpotifyTokenStore()
     
     private init() {
         // Set up cache directory
@@ -183,10 +214,10 @@ class SpotifyAPIService: ObservableObject, @unchecked Sendable {
         }
         
         // Ensure we have a valid access token
-        try await ensureValidAccessToken()
+        let accessToken = try await ensureValidAccessToken()
         
         // Search for artist
-        let artists = try await performSearch(query: name, type: "artist")
+        let artists = try await performSearch(query: name, type: "artist", accessToken: accessToken)
         
         // Find best match
         guard let bestMatch = findBestMatch(for: name, in: artists) else {
@@ -204,15 +235,13 @@ class SpotifyAPIService: ObservableObject, @unchecked Sendable {
     
     // MARK: - Authentication
     
-    private func ensureValidAccessToken() async throws {
-        if let token = accessToken, !token.isExpired {
-            return // Token is still valid
+    private func ensureValidAccessToken() async throws -> SpotifyAccessToken {
+        try await tokenStore.validToken { [self] in
+            print("🔐 Spotify: Getting new access token...")
+            let token = try await self.getAccessToken()
+            print("✅ Spotify: Successfully obtained access token")
+            return token
         }
-        
-        // Need to get a new token
-        print("🔐 Spotify: Getting new access token...")
-        accessToken = try await getAccessToken()
-        print("✅ Spotify: Successfully obtained access token")
     }
     
     private func getAccessToken() async throws -> SpotifyAccessToken {
@@ -250,11 +279,7 @@ class SpotifyAPIService: ObservableObject, @unchecked Sendable {
     
     // MARK: - Search
     
-    private func performSearch(query: String, type: String) async throws -> [SpotifyArtist] {
-        guard let accessToken = accessToken else {
-            throw SpotifyAPIError.noAccessToken
-        }
-        
+    private func performSearch(query: String, type: String, accessToken: SpotifyAccessToken) async throws -> [SpotifyArtist] {
         let encodedQuery = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let urlString = "\(baseURL)/search?q=\(encodedQuery)&type=\(type)&limit=10"
         
@@ -352,11 +377,49 @@ class SpotifyAPIService: ObservableObject, @unchecked Sendable {
         
         do {
             let data = try JSONEncoder().encode(cached)
-            try data.write(to: fileURL)
+            try data.write(to: fileURL, options: .atomic)
             print("💾 Spotify: Cached artist data for: \(name)")
         } catch {
             print("❌ Spotify: Failed to cache artist data: \(error)")
         }
+    }
+
+    func purgeExpiredDiskCache() async {
+        let directory = cacheDirectory
+        await Task.detached(priority: .utility) {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: nil
+            )) ?? []
+
+            var removed = 0
+            for fileURL in files where fileURL.pathExtension == "json" {
+                guard let data = try? Data(contentsOf: fileURL) else { continue }
+                let cached = try? JSONDecoder().decode(CachedSpotifyArtistInfo.self, from: data)
+                guard cached == nil || cached!.isExpired else { continue }
+                if (try? FileManager.default.removeItem(at: fileURL)) != nil {
+                    removed += 1
+                }
+            }
+
+            if removed > 0 {
+                print("🗑️ Spotify: Removed \(removed) expired cache file(s)")
+            }
+        }.value
+    }
+
+    func clearAllCache() async {
+        cache.removeAllObjects()
+        let directory = cacheDirectory
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+                for fileURL in files {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+        }.value
+        print("🗑️ Spotify: Cleared all artist metadata cache")
     }
 }
 

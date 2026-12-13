@@ -58,6 +58,20 @@
 			<string>%ld 个源文件</string>
 		</dict>
 	</dict>
+	<key>remove_files_from_library_confirmation_message</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>要将这 %#@songs@从媒体库中移除吗？音频源文件将保留在设备上。</string>
+		<key>songs</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>other</key>
+			<string>%ld 首歌曲</string>
+		</dict>
+	</dict>
 	<key>found_tracks</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

@@ -16,6 +16,17 @@ private struct AVAudioUnitEQBox: @unchecked Sendable {
     let node: AVAudioUnitEQ
 }
 
+private struct AVAudioUnitReverbBox: @unchecked Sendable {
+    let node: AVAudioUnitReverb
+}
+
+/// What a time-pitch insertion inside `modifyProcessingGraph` came back with.
+/// The block runs synchronously, so this is read straight after the call.
+private final class TimePitchInsertionResult: @unchecked Sendable {
+    var node: AVAudioUnitTimePitch?
+    var failed = false
+}
+
 /// Whether CarPlay is connected, published on its own.
 ///
 /// The library list screens filter out Opus/Vorbis/DSD while the car is
@@ -161,81 +172,138 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 band.gain = 0.0
                 band.bandwidth = 1.0
                 band.filterType = .parametric
-                band.bypass = false
+                band.bypass = true
             }
         }
 
+    /// Takes the effects chain - EQ, reverb and the playback-speed unit - out
+    /// of the graph. Every caller is about to load a new decoder, stop, or
+    /// replace the player, and play() puts the chain back for the new format.
     private func cleanupEqualizer() {
-        if let equalizer = sfbEqualizer {
+        let equalizer = sfbEqualizer
+        let reverb = sfbReverb
+        if equalizer != nil || reverb != nil {
             audioPlayer?.modifyProcessingGraph { [weak self] engine in
                 guard let self else { return }
-                if engine.attachedNodes.contains(equalizer) {
-                    self.removeEqualizer(equalizer, from: engine)
-                }
+                self.removeEffectsChain(equalizer: equalizer, reverb: reverb, from: engine)
             }
         }
         sfbEqualizer = nil
+        sfbReverb = nil
+        sfbAppliedReverbPreset = nil
+        // After the EQ: its removal walks back from the mixer and reconnects
+        // whatever fed it - the time-pitch unit - which this then removes too.
+        cleanupTimePitch()
     }
 
-    nonisolated private func removeEqualizer(_ equalizer: AVAudioUnitEQ, from engine: AVAudioEngine) {
-        guard engine.attachedNodes.contains(equalizer) else {
-            print("ℹ️ EQ node already detached")
+    nonisolated private func removeEffectsChain(
+        equalizer: AVAudioUnitEQ?,
+        reverb: AVAudioUnitReverb?,
+        from engine: AVAudioEngine
+    ) {
+        let attachedEQ = equalizer.flatMap { engine.attachedNodes.contains($0) ? $0 : nil }
+        let attachedReverb = reverb.flatMap { engine.attachedNodes.contains($0) ? $0 : nil }
+        guard attachedEQ != nil || attachedReverb != nil else {
+            print("ℹ️ EQ/Reverb nodes already detached")
             return
         }
 
-        let mixerConnection = engine.inputConnectionPoint(for: engine.mainMixerNode, inputBus: 0)
-        let isEQFeedingMixer = mixerConnection?.node === equalizer
+        // Walk backwards from mainMixerNode past our effect nodes to locate the upstream source.
+        var cursor: AVAudioNode = engine.mainMixerNode
+        var traversedOurNode = false
+        var upstreamNode: AVAudioNode?
+        var upstreamBus: AVAudioNodeBus = 0
 
-        let upstreamConnection = engine.inputConnectionPoint(for: equalizer, inputBus: 0)
-        let upstreamNode = upstreamConnection?.node
+        while let connection = engine.inputConnectionPoint(for: cursor, inputBus: 0),
+              let source = connection.node {
+            if source === attachedEQ || source === attachedReverb {
+                traversedOurNode = true
+                cursor = source
+            } else {
+                if traversedOurNode {
+                    upstreamNode = source
+                    upstreamBus = connection.bus
+                }
+                break
+            }
+        }
 
-        if isEQFeedingMixer, let upstreamNode {
-            let upstreamBus = upstreamConnection?.bus ?? 0
+        if traversedOurNode, let upstreamNode {
             let reconnectFormat = upstreamNode.outputFormat(forBus: upstreamBus)
 
             engine.disconnectNodeInput(engine.mainMixerNode)
-            engine.disconnectNodeOutput(equalizer)
-            engine.disconnectNodeInput(equalizer)
-            engine.detach(equalizer)
+            if let attachedReverb {
+                engine.disconnectNodeOutput(attachedReverb)
+                engine.disconnectNodeInput(attachedReverb)
+                engine.detach(attachedReverb)
+            }
+            if let attachedEQ {
+                engine.disconnectNodeOutput(attachedEQ)
+                engine.disconnectNodeInput(attachedEQ)
+                engine.detach(attachedEQ)
+            }
 
-            engine.connect(upstreamNode, to: engine.mainMixerNode, format: reconnectFormat)
-            print("🔗 Restored \(upstreamNode) → mainMixerNode after EQ removal")
+            engine.connect(upstreamNode, to: engine.mainMixerNode, format: reconnectFormat.sampleRate > 0 ? reconnectFormat : nil)
+            print("🔗 Restored \(upstreamNode) → mainMixerNode after EQ/Reverb removal")
         } else {
-            engine.disconnectNodeOutput(equalizer)
-            engine.disconnectNodeInput(equalizer)
-            engine.detach(equalizer)
-            print("🧹 Removed SFBAudioEngine EQ (no upstream reconnection needed)")
+            if let attachedReverb {
+                engine.disconnectNodeOutput(attachedReverb)
+                engine.disconnectNodeInput(attachedReverb)
+                engine.detach(attachedReverb)
+            }
+            if let attachedEQ {
+                engine.disconnectNodeOutput(attachedEQ)
+                engine.disconnectNodeInput(attachedEQ)
+                engine.detach(attachedEQ)
+            }
+            print("🧹 Removed SFBAudioEngine EQ/Reverb (no upstream reconnection needed)")
         }
     }
 
     private func attachEqualizerToEngine(with format: AVAudioFormat?, retryCount: Int = 0) {
         guard let player = audioPlayer else { return }
 
-        // Skip EQ if not enabled by user
-        guard eqManager.isEnabled else {
-            print("ℹ️ EQ not enabled by user - skipping attachment")
+        // Never insert DSP into a DoP stream - altering samples corrupts the DSD markers.
+        guard !loadedDecoderUsesDoP else {
+            print("ℹ️ DoP stream active - skipping EQ/Reverb attachment")
             return
         }
 
-        // Skip EQ if previous attachment failed (prevents repeated crashes)
+        // Skip attachment if neither EQ nor Reverb is enabled by user
+        guard eqManager.hasActiveEffects else {
+            print("ℹ️ EQ and Reverb not enabled by user - skipping attachment")
+            return
+        }
+
+        // Skip attachment if previous attempt failed (prevents repeated crashes)
         if eqAttachmentFailed {
-            print("⚠️ EQ attachment previously failed - skipping to prevent crash")
+            print("⚠️ EQ/Reverb attachment previously failed - skipping to prevent crash")
             return
         }
 
         let maxRetries = 3
         let eqEnabled = eqManager.isEnabled
         let globalGain = Float(eqManager.globalGain)
+        let reverbEnabled = eqManager.reverbEnabled
+        let reverbPreset = eqManager.reverbPreset
+        let reverbWetDryMix = Float(eqManager.reverbWetDryMix)
+        let includeReverb = EQManager.formatSupportsReverb(format)
 
         guard formatSupportsSFBEQ(format) else {
-            print("⚠️ SFBAudioEngine EQ not supported for format: \(format?.description ?? "nil")")
+            print("⚠️ SFBAudioEngine EQ/Reverb not supported for format: \(format?.description ?? "nil")")
             player.modifyProcessingGraph { [weak self] engine in
                 guard let self else { return }
-                if let existing = engine.attachedNodes.compactMap({ $0 as? AVAudioUnitEQ }).first {
-                    self.removeEqualizer(existing, from: engine)
+                let existingEQ = engine.attachedNodes.compactMap { $0 as? AVAudioUnitEQ }.first
+                let existingReverb = engine.attachedNodes.compactMap { $0 as? AVAudioUnitReverb }.first
+                if existingEQ != nil || existingReverb != nil {
+                    self.removeEffectsChain(equalizer: existingEQ, reverb: existingReverb, from: engine)
                 }
             }
-            Task { @MainActor [weak self] in self?.sfbEqualizer = nil }
+            Task { @MainActor [weak self] in
+                self?.sfbEqualizer = nil
+                self?.sfbReverb = nil
+                self?.sfbAppliedReverbPreset = nil
+            }
             return
         }
 
@@ -243,7 +311,6 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             guard let self else { return }
 
             var equalizer = self.sfbEqualizer
-
             if equalizer == nil {
                 equalizer = engine.attachedNodes.compactMap { $0 as? AVAudioUnitEQ }.first
             }
@@ -263,96 +330,131 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
 
             guard let equalizer else { return }
 
+            var reverb: AVAudioUnitReverb?
+            if includeReverb {
+                reverb = self.sfbReverb ?? engine.attachedNodes.compactMap { $0 as? AVAudioUnitReverb }.first
+                if reverb == nil {
+                    let newReverb = AVAudioUnitReverb()
+                    newReverb.loadFactoryPreset(reverbPreset.avPreset)
+                    newReverb.wetDryMix = reverbWetDryMix
+                    newReverb.bypass = !reverbEnabled
+                    engine.attach(newReverb)
+                    reverb = newReverb
+                    print("✅ Reverb node attached via modifyProcessingGraph")
+                } else if let existingReverb = reverb, !engine.attachedNodes.contains(where: { $0 === existingReverb }) {
+                    engine.attach(existingReverb)
+                    print("✅ Reattached existing SFBAudioEngine Reverb node")
+                }
+            }
+
             let eqBox = AVAudioUnitEQBox(node: equalizer)
+            let reverbBox = reverb.map { AVAudioUnitReverbBox(node: $0) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.sfbEqualizer = eqBox.node
+                self.sfbReverb = reverbBox?.node
+                if reverbBox != nil {
+                    self.sfbAppliedReverbPreset = reverbPreset
+                }
                 self.applySFBEQSettings()
+                self.applySFBReverbSettings()
             }
 
-            let eqConnectedToMain = engine.outputConnectionPoints(for: equalizer, outputBus: 0)
-                .contains(where: { $0.node === engine.mainMixerNode })
-
-            if eqConnectedToMain {
-                print("🎛️ SFBAudioEngine EQ already present in graph")
-                return
+            // Check whether the desired chain is already wired into mainMixerNode.
+            if let reverb {
+                let eqFeedsReverb = engine.outputConnectionPoints(for: equalizer, outputBus: 0)
+                    .contains(where: { $0.node === reverb })
+                let reverbFeedsMixer = engine.outputConnectionPoints(for: reverb, outputBus: 0)
+                    .contains(where: { $0.node === engine.mainMixerNode })
+                if eqFeedsReverb && reverbFeedsMixer {
+                    print("🎛️ SFBAudioEngine EQ + Reverb already present in graph")
+                    return
+                }
+            } else {
+                let eqConnectedToMain = engine.outputConnectionPoints(for: equalizer, outputBus: 0)
+                    .contains(where: { $0.node === engine.mainMixerNode })
+                if eqConnectedToMain {
+                    print("🎛️ SFBAudioEngine EQ already present in graph")
+                    return
+                }
             }
 
-            if let connection = engine.inputConnectionPoint(for: engine.mainMixerNode, inputBus: 0),
-               let upstreamNode = connection.node,
-               upstreamNode !== equalizer {
-                let bus = connection.bus
+            let connectEffectsChain: (AVAudioNode, AVAudioNodeBus, Bool) -> Bool = { upstreamNode, bus, disconnectSourceOutput in
                 // Prefer the node's actual render format - the decoder format can
-                // differ from what the player node outputs, and a mismatched
-                // connect throws
+                // differ from what the player node outputs, and a mismatched connect throws.
                 let nodeFormat = upstreamNode.outputFormat(forBus: bus)
                 let connectFormat = nodeFormat.sampleRate > 0 ? nodeFormat : format
-                engine.disconnectNodeInput(engine.mainMixerNode)
+                let reverbOutFormat = EQManager.reverbOutputFormat(for: connectFormat)
 
-                // Try to connect - if it fails, mark EQ as failed
+                engine.disconnectNodeInput(engine.mainMixerNode)
+                if disconnectSourceOutput {
+                    engine.disconnectNodeOutput(upstreamNode)
+                }
+                engine.disconnectNodeInput(equalizer)
+                engine.disconnectNodeOutput(equalizer)
+                if let reverb {
+                    engine.disconnectNodeInput(reverb)
+                    engine.disconnectNodeOutput(reverb)
+                }
+
                 do {
                     try ObjCExceptionCatcher.tryCatch({
-                        engine.connect(equalizer, to: engine.mainMixerNode, format: connectFormat)
-                        engine.connect(upstreamNode, to: equalizer, format: connectFormat)
+                        if let reverb {
+                            engine.connect(reverb, to: engine.mainMixerNode, format: reverbOutFormat)
+                            engine.connect(equalizer, to: reverb, format: connectFormat)
+                            engine.connect(upstreamNode, to: equalizer, format: connectFormat)
+                        } else {
+                            engine.connect(equalizer, to: engine.mainMixerNode, format: connectFormat)
+                            engine.connect(upstreamNode, to: equalizer, format: connectFormat)
+                        }
                     })
+                    return true
                 } catch {
-                    print("❌ EQ connection failed in attachEqualizerToEngine: \(error.localizedDescription)")
+                    print("❌ EQ/Reverb connection failed in attachEqualizerToEngine: \(error.localizedDescription)")
                     // CRITICAL: the mixer input was already disconnected above.
                     // Restore the original connection or ALL SFB playback
                     // (Opus/Vorbis/DSD) stays silent (issue #75).
                     try? ObjCExceptionCatcher.tryCatch({
+                        if let reverb {
+                            engine.disconnectNodeOutput(reverb)
+                            engine.disconnectNodeInput(reverb)
+                        }
                         engine.disconnectNodeOutput(equalizer)
+                        engine.disconnectNodeInput(equalizer)
                         engine.connect(upstreamNode, to: engine.mainMixerNode, format: nodeFormat.sampleRate > 0 ? nodeFormat : nil)
                     })
-                    print("🔗 Restored direct connection after EQ failure")
+                    print("🔗 Restored direct connection after EQ/Reverb failure")
                     Task { @MainActor [weak self] in
                         self?.eqAttachmentFailed = true
                     }
-                    return
+                    return false
                 }
+            }
 
-                print("🔗 Inserted EQ between \(upstreamNode) and mainMixerNode")
+            if let connection = engine.inputConnectionPoint(for: engine.mainMixerNode, inputBus: 0),
+               let upstreamNode = connection.node,
+               upstreamNode !== equalizer,
+               upstreamNode !== reverb {
+                if connectEffectsChain(upstreamNode, connection.bus, false) {
+                    print("🔗 Inserted EQ\(reverb != nil ? " + Reverb" : "") between \(upstreamNode) and mainMixerNode")
+                }
                 return
             }
 
             let fallbackNode = engine.attachedNodes.first(where: { node in
-                if node === equalizer || node === engine.mainMixerNode || node === engine.outputNode { return false }
+                if node === equalizer || node === reverb || node === engine.mainMixerNode || node === engine.outputNode { return false }
                 let className = String(describing: type(of: node))
                 return className.contains("SFBAudioPlayerNode") || node is AVAudioPlayerNode
             })
 
             if let sourceNode = fallbackNode {
-                let nodeFormat = sourceNode.outputFormat(forBus: 0)
-                let connectFormat = nodeFormat.sampleRate > 0 ? nodeFormat : format
-                engine.disconnectNodeInput(engine.mainMixerNode)
-                engine.disconnectNodeOutput(sourceNode)
-
-                // Try to connect - if it fails, mark EQ as failed
-                do {
-                    try ObjCExceptionCatcher.tryCatch({
-                        engine.connect(sourceNode, to: equalizer, format: connectFormat)
-                        engine.connect(equalizer, to: engine.mainMixerNode, format: connectFormat)
-                    })
-                } catch {
-                    print("❌ EQ connection failed (fallback): \(error.localizedDescription)")
-                    // CRITICAL: restore the direct connection or SFB playback
-                    // stays silent (issue #75)
-                    try? ObjCExceptionCatcher.tryCatch({
-                        engine.disconnectNodeOutput(equalizer)
-                        engine.connect(sourceNode, to: engine.mainMixerNode, format: nodeFormat.sampleRate > 0 ? nodeFormat : nil)
-                    })
-                    print("🔗 Restored direct connection after EQ failure (fallback)")
-                    Task { @MainActor [weak self] in
-                        self?.eqAttachmentFailed = true
-                    }
-                    return
+                if connectEffectsChain(sourceNode, 0, true) {
+                    print("🔗 Inserted EQ\(reverb != nil ? " + Reverb" : "") between \(sourceNode) and mainMixerNode (fallback)")
                 }
-
-                print("🔗 Inserted EQ between \(sourceNode) and mainMixerNode (fallback)")
                 return
             }
 
-            print("⚠️ Unable to locate upstream node for SFBAudioEngine EQ insertion")
+            print("⚠️ Unable to locate upstream node for SFBAudioEngine EQ/Reverb insertion")
 
             if retryCount < maxRetries {
                 Task { @MainActor [weak self] in
@@ -378,9 +480,11 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
     private var hasConfiguredSessionForLoadedDecoder = false
     private var hasReportedEndOfAudio = true
 
-    // EQ integration for SFBAudioEngine (native approach following wiki)
+    // EQ & Reverb integration for SFBAudioEngine (native approach following wiki)
     let eqManager = EQManager.shared
     private var sfbEqualizer: AVAudioUnitEQ?
+    private var sfbReverb: AVAudioUnitReverb?
+    private var sfbAppliedReverbPreset: ReverbPreset?
 
     @Published var isPlaying = false
     @Published var currentTime: TimeInterval = 0
@@ -406,6 +510,10 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
     /// decoder is fine, the render graph is not, so the caller should rebuild
     /// rather than tell the user the track is unplayable.
     var onPlaybackStalled: (() -> Void)?
+    /// Fired when the loaded track turns out not to take the playback-speed
+    /// unit after all - its insertion failed at play time - so PlayerEngine
+    /// can tell the speed controls and the lock screen.
+    var onPlaybackRateAvailabilityChanged: (() -> Void)?
     private var lastObservedPlaybackTime: TimeInterval = -1
     private var lastPlaybackAdvanceAt = Date()
     private static let stallDetectionWindow: TimeInterval = 1.5
@@ -546,6 +654,10 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             return
         }
 
+        // Guard SFBAudioEngine's noexcept AVAudioEngineConfigurationChange
+        // handler against invalid 0-Hz hardware output formats on iOS route changes.
+        ObjCExceptionCatcher.installAudioEngineOutputConnectGuard()
+
         // Try to create AudioPlayer
         audioPlayer = AudioPlayer()
 
@@ -556,6 +668,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         }
 
         audioPlayer?.delegate = self
+        applyLevellingToMixer()
         print("🔄 SFBAudioEngine AudioPlayer initialized successfully")
     }
 
@@ -624,6 +737,187 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         return isLinearPCM && isFloat && streamDescription.mBitsPerChannel == 32
     }
 
+    // MARK: - Playback speed
+    //
+    // An AVAudioUnitTimePitch straight after the source node, ahead of the EQ
+    // and reverb: source -> time pitch -> EQ -> reverb -> mixer. It has the
+    // same lifecycle as the EQ: out of the graph whenever a new decoder is
+    // loaded (cleanupEqualizer), back in on play() for the new format, and
+    // bypassed at normal speed so 1x is untouched. Never inserted for DoP,
+    // where any processing corrupts the DSD markers. See PlayerEngine's
+    // "Playback speed" section for the whole picture.
+
+    /// The listener's speed, kept across loads and player resets.
+    private var playbackRate: Float = 1
+    /// The unit in the current player's graph. A fresh one is built for each
+    /// player: a node belongs to one engine, and resetAudioPlayer() replaces
+    /// the engine along with the player.
+    private var sfbTimePitch: AVAudioUnitTimePitch?
+    /// Set when the unit could not be wired in for the loaded decoder, which
+    /// then plays at normal speed. Cleared by the next load.
+    private var timePitchAttachmentFailed = false
+
+    /// Whether the loaded decoder can play at a speed other than normal.
+    var canChangePlaybackRate: Bool {
+        guard let decoder = loadedDecoder else { return true }
+        return !loadedDecoderUsesDoP
+            && !timePitchAttachmentFailed
+            && PlaybackSpeed.timePitchSupports(decoder.processingFormat)
+    }
+
+    /// Sets the speed and applies it at once to the song that is playing.
+    func setPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        applyRateToTimePitch()
+    }
+
+    private func applyRateToTimePitch() {
+        guard let pitch = sfbTimePitch else { return }
+        // A DoP decoder never gets the unit, but a stale one must not play
+        // a DSD bitstream at anything but unity either.
+        let rate: Float = loadedDecoderUsesDoP ? 1 : playbackRate
+        if pitch.rate != rate {
+            pitch.rate = rate
+        }
+        let bypass = rate == 1
+        if pitch.bypass != bypass {
+            pitch.bypass = bypass
+        }
+    }
+
+    /// Wires the unit in straight after the source node. A no-op when it is
+    /// already there - play() calls this on every resume.
+    private func attachTimePitchToEngine() {
+        guard let player = audioPlayer,
+              let decoder = loadedDecoder,
+              !loadedDecoderUsesDoP,
+              !timePitchAttachmentFailed,
+              PlaybackSpeed.timePitchSupports(decoder.processingFormat) else { return }
+
+        let existing = sfbTimePitch
+        let rate = playbackRate
+        let result = TimePitchInsertionResult()
+        player.modifyProcessingGraph { engine in
+            let outcome = SFBAudioEngineManager.insertTimePitch(reusing: existing, rate: rate, in: engine)
+            result.node = outcome.node
+            result.failed = outcome.failed
+        }
+
+        if let node = result.node {
+            sfbTimePitch = node
+            applyRateToTimePitch()
+        } else if result.failed {
+            sfbTimePitch = nil
+            timePitchAttachmentFailed = true
+            onPlaybackRateAvailabilityChanged?()
+        }
+    }
+
+    /// Takes the unit out and joins its neighbours back up. Called from
+    /// cleanupEqualizer(), after the EQ and reverb have gone.
+    private func cleanupTimePitch() {
+        guard let pitch = sfbTimePitch else { return }
+        sfbTimePitch = nil
+        audioPlayer?.modifyProcessingGraph { engine in
+            SFBAudioEngineManager.removeTimePitch(pitch, from: engine)
+        }
+    }
+
+    /// Puts `existing` - or a new unit - between the source node and whatever
+    /// the source feeds now: the mixer, or the EQ if it is already in.
+    ///
+    /// - Returns: the unit now in the graph, or `failed` when the engine
+    ///   refused the connection (the source is then put back as it was).
+    nonisolated private static func insertTimePitch(
+        reusing existing: AVAudioUnitTimePitch?,
+        rate: Float,
+        in engine: AVAudioEngine
+    ) -> (node: AVAudioUnitTimePitch?, failed: Bool) {
+        // SFBAudioPlayer has exactly one source node.
+        guard let source = engine.attachedNodes.first(where: { $0 is AVAudioSourceNode }),
+              let downstream = engine.outputConnectionPoints(for: source, outputBus: 0).first,
+              let next = downstream.node else {
+            print("⚠️ Time pitch: no connected source node to insert after")
+            return (nil, false)
+        }
+        if let existing, next === existing {
+            return (existing, false)
+        }
+
+        let format = source.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, PlaybackSpeed.timePitchSupports(format) else {
+            print("ℹ️ Time pitch skipped for \(format) - this track plays at normal speed")
+            return (nil, false)
+        }
+
+        let pitch: AVAudioUnitTimePitch
+        if let existing, engine.attachedNodes.contains(existing) {
+            pitch = existing
+        } else {
+            pitch = AVAudioUnitTimePitch()
+            engine.attach(pitch)
+        }
+        // Set before it carries audio: the source is rendering, and a fresh
+        // unit starts processing at 1x rather than bypassed, so normal speed
+        // would not be untouched for the first buffers.
+        pitch.rate = rate
+        pitch.bypass = rate == 1
+
+        do {
+            try ObjCExceptionCatcher.tryCatch {
+                engine.disconnectNodeOutput(source)
+                engine.disconnectNodeInput(pitch)
+                engine.disconnectNodeOutput(pitch)
+                engine.connect(pitch, to: next, fromBus: 0, toBus: downstream.bus, format: format)
+                engine.connect(source, to: pitch, format: format)
+            }
+            print("🔗 Inserted time pitch after the SFBAudioEngine source node")
+            return (pitch, false)
+        } catch {
+            print("❌ Time pitch insertion failed - this track plays at normal speed: \(error.localizedDescription)")
+            // The source's output was already disconnected above. Put it
+            // back, or the track plays nothing at all.
+            try? ObjCExceptionCatcher.tryCatch {
+                engine.disconnectNodeInput(pitch)
+                engine.disconnectNodeOutput(pitch)
+                engine.disconnectNodeOutput(source)
+                engine.connect(source, to: next, fromBus: 0, toBus: downstream.bus, format: format)
+            }
+            if engine.attachedNodes.contains(pitch) {
+                engine.detach(pitch)
+            }
+            return (nil, true)
+        }
+    }
+
+    nonisolated private static func removeTimePitch(_ pitch: AVAudioUnitTimePitch, from engine: AVAudioEngine) {
+        guard engine.attachedNodes.contains(pitch) else { return }
+        let upstream = engine.inputConnectionPoint(for: pitch, inputBus: 0)
+        let downstream = engine.outputConnectionPoints(for: pitch, outputBus: 0).first
+
+        engine.disconnectNodeInput(pitch)
+        engine.disconnectNodeOutput(pitch)
+        engine.detach(pitch)
+
+        guard let upstream, let source = upstream.node,
+              let downstream, let next = downstream.node else { return }
+        let format = source.outputFormat(forBus: upstream.bus)
+        do {
+            try ObjCExceptionCatcher.tryCatch {
+                engine.connect(
+                    source,
+                    to: next,
+                    fromBus: upstream.bus,
+                    toBus: downstream.bus,
+                    format: format.sampleRate > 0 ? format : nil
+                )
+            }
+            print("🔗 Restored \(source) → \(next) after time pitch removal")
+        } catch {
+            print("❌ Could not reconnect after time pitch removal: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Playback Control
 
     /// Prepares a decoder without starting audio. Call `play()` explicitly once
@@ -633,8 +927,9 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         try Task.checkCancellation()
 
         // Each track gets a fresh attempt at the EQ graph; the previous
-        // track's format may simply have been unsupported.
+        // track's format may simply have been unsupported. Same for speed.
         eqAttachmentFailed = false
+        timePitchAttachmentFailed = false
 
         // Don't use SFBAudioEngine in CarPlay environment
         if carPlayIsActiveNow {
@@ -1148,6 +1443,10 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             resetPlaybackStallDetection()
             startUpdateTimer()
             if let decoder = loadedDecoder {
+                // Speed first: it goes straight after the source, and the EQ
+                // then inserts itself between whatever feeds the mixer - the
+                // speed unit - and the mixer.
+                attachTimePitchToEngine()
                 attachEqualizerToEngine(with: decoder.processingFormat)
             }
             print("▶️ SFBAudioEngine resumed playback")
@@ -1206,6 +1505,9 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         // reload: `hasLoadedDecoder` reports that, and PlayerEngine's play path
         // falls through to its reload-and-seek branch when it is false.
         audioPlayer?.stop()
+        cleanupEqualizer()
+        audioPlayer?.delegate = nil
+        audioPlayer = nil
         isPlaying = false
         updateTimer?.invalidate()
         updateTimer = nil
@@ -1246,6 +1548,12 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         updateTimer?.invalidate()
         updateTimer = nil
         cleanupEqualizer()
+        // Release the dormant AudioPlayer so its AVAudioEngine is not left
+        // observing AVAudioEngineConfigurationChangeNotification in the
+        // background when SFB playback is no longer active. `load(url:)`
+        // recreates it lazily via `setupAudioPlayer()`.
+        audioPlayer?.delegate = nil
+        audioPlayer = nil
     }
 
     func seek(to time: TimeInterval) throws {
@@ -1268,6 +1576,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 print("❌ DSD seeking failed: \(time)s")
                 throw seekRejected(time)
             }
+            resetReverbTail()
             currentTime = time
             print("✅ DSD file seeked to time: \(time)s")
             return
@@ -1288,6 +1597,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
 
             // Try frame-based seeking first (most precise)
             if player.seek(frame: AVAudioFramePosition(safeFramePosition)) {
+                resetReverbTail()
                 currentTime = time
                 print("✅ SFBAudioEngine seeked to frame: \(safeFramePosition)")
                 return
@@ -1295,6 +1605,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
 
             // Frame seeking failed, try time-based seeking
             if player.seek(time: time) {
+                resetReverbTail()
                 currentTime = time
                 print("✅ SFBAudioEngine seeked to time: \(time)s (frame seek failed)")
                 return
@@ -1315,6 +1626,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             print("❌ Time-only seeking failed: \(time)s")
             throw seekRejected(time)
         }
+        resetReverbTail()
         currentTime = time
         print("✅ SFBAudioEngine seeked by time (no frame information): \(time)s")
     }
@@ -1488,6 +1800,25 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         applySFBEQSettings()
     }
 
+    /// Update Reverb settings from EQManager (applies to SFBAudioEngine reverb node)
+    func updateReverbSettings() {
+        if eqManager.reverbEnabled,
+           sfbReverb == nil,
+           let decoder = loadedDecoder,
+           EQManager.formatSupportsReverb(decoder.processingFormat) {
+            eqAttachmentFailed = false
+            attachEqualizerToEngine(with: decoder.processingFormat)
+            return
+        }
+
+        applySFBReverbSettings()
+    }
+
+    /// Clears any lingering reverb delay tail on the SFBAudioEngine reverb node.
+    func resetReverbTail() {
+        sfbReverb?.reset()
+    }
+
     private func configureSFBEQBands(_ equalizer: AVAudioUnitEQ) {
         // Apply frequency-specific gains from EQManager
         let eqFrequencies = eqManager.currentEQFrequencies
@@ -1575,10 +1906,10 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 band.gain = 0.0
                 band.bandwidth = 1.0
                 band.filterType = .parametric
-                band.bypass = false
+                band.bypass = true
             }
 
-            print("🎛️ Configured \(bandCount) SFBAudioEngine EQ bands with default frequencies")
+            print("🎛️ Configured \(bandCount) SFBAudioEngine EQ bands (bypassed, no preset)")
         }
     }
 
@@ -1592,12 +1923,34 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         equalizer.bypass = !eqManager.isEnabled
 
         // Apply global gain
-        equalizer.globalGain = Float(eqManager.globalGain)
+        equalizer.globalGain = eqManager.isEnabled ? Float(eqManager.globalGain) : 0.0
 
         // Reconfigure bands with current EQ settings
         configureSFBEQBands(equalizer)
 
         print("🎛️ SFBAudioEngine EQ updated: enabled=\(eqManager.isEnabled), globalGain=\(eqManager.globalGain)dB")
+    }
+
+    private func applySFBReverbSettings() {
+        guard let reverb = sfbReverb else {
+            return
+        }
+
+        let desiredPreset = eqManager.reverbPreset
+        if sfbAppliedReverbPreset != desiredPreset {
+            reverb.loadFactoryPreset(desiredPreset.avPreset)
+            sfbAppliedReverbPreset = desiredPreset
+        }
+
+        reverb.wetDryMix = Float(eqManager.reverbWetDryMix)
+        let shouldBypass = !eqManager.reverbEnabled
+        let wasActive = !reverb.bypass
+        reverb.bypass = shouldBypass
+        if shouldBypass && wasActive {
+            reverb.reset()
+        }
+
+        print("🎛️ SFBAudioEngine Reverb updated: enabled=\(eqManager.reverbEnabled), preset=\(desiredPreset.rawValue), wetDryMix=\(eqManager.reverbWetDryMix.rounded(toPlaces: 1))%")
     }
 
     // MARK: - Format Support Check
@@ -2066,6 +2419,20 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
         // So we always skip EQ in this delegate method and rely on attachEqualizerToEngine instead
         // This prevents crashes and keeps the delegate method simple
         print("ℹ️ Skipping EQ in delegate - EQ will be attached via attachEqualizerToEngine if enabled")
+
+        // SFB calls this only when nodes sit between the source and the mixer,
+        // and it has already disconnected the source. Those nodes - the speed
+        // unit, EQ and reverb - are wired for the old format. Left connected,
+        // the old chain keeps the mixer's bus 0 and the source lands on bus 1,
+        // where attachEqualizerToEngine's "already in place" check sees the
+        // dead chain and never re-inserts it. Unhooking them frees bus 0 for
+        // the source; they stay attached, and play() wires each back in for
+        // the new format.
+        for node in engine.attachedNodes
+        where node is AVAudioUnitTimePitch || node is AVAudioUnitEQ || node is AVAudioUnitReverb {
+            engine.disconnectNodeInput(node)
+            engine.disconnectNodeOutput(node)
+        }
         return engine.mainMixerNode
     }
 
@@ -2083,10 +2450,14 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             print("⚠️ Failed to increase buffer for background: \(error)")
         }
 
-        // Reduce processing load by temporarily disabling EQ if possible
+        // Reduce processing load by temporarily disabling EQ & Reverb if possible
         if let equalizer = sfbEqualizer {
             equalizer.bypass = true
             print("✅ Temporarily bypassed EQ for background stability")
+        }
+        if let reverb = sfbReverb {
+            reverb.bypass = true
+            print("✅ Temporarily bypassed Reverb for background stability")
         }
     }
 
@@ -2102,10 +2473,14 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             print("⚠️ Failed to restore buffer for foreground: \(error)")
         }
 
-        // Re-enable EQ based on current settings
+        // Re-enable EQ & Reverb based on current settings
         if let equalizer = sfbEqualizer {
             equalizer.bypass = !eqManager.isEnabled
             print("✅ Restored EQ bypass state for foreground")
+        }
+        if let reverb = sfbReverb {
+            reverb.bypass = !eqManager.reverbEnabled
+            print("✅ Restored Reverb bypass state for foreground")
         }
     }
 

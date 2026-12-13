@@ -66,6 +66,22 @@
 			<string>%ld files</string>
 		</dict>
 	</dict>
+	<key>remove_files_from_library_confirmation_message</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>Remove %#@songs@ from your library? The audio files will remain on disk.</string>
+		<key>songs</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%ld song</string>
+			<key>other</key>
+			<string>%ld songs</string>
+		</dict>
+	</dict>
 	<key>found_tracks</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>

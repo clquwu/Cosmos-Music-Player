@@ -13,6 +13,55 @@ import CryptoKit
 import ImageIO
 import SFBAudioEngine
 
+/// Bounds how many artwork file reads/decodes run concurrently so scrolling a
+/// large library or handling `LibraryNeedsRefresh` cannot spike memory into OOM.
+private actor ArtworkExtractionLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if active < limit {
+            active += 1
+            return true
+        }
+
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                waiters.append((id: id, continuation: continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+
+    func release() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        active = max(0, active - 1)
+    }
+}
+
 @MainActor
 class ArtworkManager: ObservableObject {
     static let shared = ArtworkManager()
@@ -23,6 +72,12 @@ class ArtworkManager: ObservableObject {
     private let thumbnailCache = NSCache<NSString, UIImage>()
     private var cachedTrackIds: Set<String> = []
     private var notificationObservers: [NSObjectProtocol] = []
+
+    /// Deduplicates concurrent requests for the same track's full artwork so
+    /// multiple rows/cards don't extract the same file simultaneously.
+    private var inFlightArtwork: [String: Task<UIImage?, Never>] = [:]
+    private nonisolated static let extractionLimiter = ArtworkExtractionLimiter(limit: 4)
+    private var pendingMappingSaveTask: Task<Void, Never>?
 
     // Persistent disk cache directory
     private let diskCacheURL: URL
@@ -120,12 +175,42 @@ class ArtworkManager: ObservableObject {
         }
     }
 
-    private func saveMapping() {
-        do {
-            let data = try PropertyListSerialization.data(fromPropertyList: artworkMapping, format: .xml, options: 0)
-            try data.write(to: mappingFileURL, options: .atomic)
-        } catch {
-            print("⚠️ Failed to save artwork mapping: \(error)")
+    private func saveMapping(immediate: Bool = false) {
+        pendingMappingSaveTask?.cancel()
+        pendingMappingSaveTask = nil
+
+        let snapshot = artworkMapping
+        let targetURL = mappingFileURL
+
+        if immediate {
+            do {
+                let data = try PropertyListSerialization.data(fromPropertyList: snapshot, format: .xml, options: 0)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                print("⚠️ Failed to save artwork mapping: \(error)")
+            }
+            return
+        }
+
+        // Coalesce burst mapping updates (e.g., 200 newly indexed tracks) and
+        // serialize/write the plist off the main actor.
+        pendingMappingSaveTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 500_000_000)
+            } catch {
+                return
+            }
+            guard let self else { return }
+            let latest = self.artworkMapping
+            await Task.detached(priority: .utility) {
+                do {
+                    let data = try PropertyListSerialization.data(fromPropertyList: latest, format: .xml, options: 0)
+                    try data.write(to: targetURL, options: .atomic)
+                } catch {
+                    print("⚠️ Failed to save artwork mapping: \(error)")
+                }
+            }.value
+            self.pendingMappingSaveTask = nil
         }
     }
 
@@ -147,7 +232,7 @@ class ArtworkManager: ObservableObject {
             cachedTrackIds.removeAll()
             knownArtworkless.removeAll()
             artworkMapping.removeAll()
-            saveMapping()
+            saveMapping(immediate: true)
             print("🗑️ Cleared \(files.count) artwork files from disk cache")
         } catch {
             print("❌ Failed to clear disk cache: \(error)")
@@ -222,9 +307,32 @@ class ArtworkManager: ObservableObject {
             return cachedImage
         }
 
+        // Deduplicate concurrent requests for the same track
+        if let existingTask = inFlightArtwork[track.stableId] {
+            return await existingTask.value
+        }
+
+        let stableId = track.stableId
+        let task = Task<UIImage?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            return await self.performGetArtwork(for: track, requestDownload: requestDownload)
+        }
+        inFlightArtwork[stableId] = task
+        let result = await task.value
+        if inFlightArtwork[stableId] == task {
+            inFlightArtwork.removeValue(forKey: stableId)
+        }
+        return result
+    }
+
+    private func performGetArtwork(for track: Track, requestDownload: Bool) async -> UIImage? {
+        // 1. Check memory cache again
+        if let cachedImage = memoryCache.object(forKey: track.stableId as NSString) {
+            return cachedImage
+        }
+
         // 2. Check disk cache (fast)
         if let diskImage = await loadFromDiskCache(stableId: track.stableId) {
-            // Store in memory cache for next time
             cacheImage(diskImage, for: track.stableId)
             return diskImage
         }
@@ -241,23 +349,30 @@ class ArtworkManager: ObservableObject {
             return await loadFolderArtwork(for: track, imagePath: folderArtworkPath, requestDownload: requestDownload)
         }
 
-        // 3. Read the file itself. This is the only step that can fill the two
-        // caches above, so everything it needs must be in place here or the
-        // track has no cover for the rest of the app's life: the scan
-        // deliberately does not pre-extract (see LibraryIndexer.saveParsedFile),
-        // and nothing else writes ArtworkCache.
-        //
-        // Two things can stand between us and the bytes, and they need opposite
-        // answers. Permission is taken first, because an external file cannot
-        // be opened by path at all. Residency is only requested - `downloadTimeout: 0`
-        // asks iCloud to start fetching and returns immediately, since a cover
-        // must never block a row from drawing - and if the bytes are genuinely
-        // still in flight the wait is handed to the retry below.
         let access = await beginReadAccess(for: track)
         defer { access.relinquish() }
         let url = access.url
 
-        try? await CloudDownloadManager.shared.ensureLocal(url, downloadTimeout: 0)
+        // Never open or parse an iCloud placeholder whose bytes have not landed.
+        // Previously `try?` swallowed `.downloadPending` and proceeded to mmap
+        // and TagLib-parse a downloading file.
+        do {
+            try await CloudDownloadManager.shared.ensureLocal(url, downloadTimeout: 0)
+        } catch CloudDownloadError.downloadPending {
+            if let folderArtworkPath {
+                return await loadFolderArtwork(for: track, imagePath: folderArtworkPath, requestDownload: requestDownload)
+            }
+            if requestDownload {
+                scheduleCloudArtworkRetryIfNeeded(for: track, at: url)
+            }
+            return nil
+        } catch {
+            // Non-pending failure (e.g. file not found / offline) — try folder art if any
+            if let folderArtworkPath {
+                return await loadFolderArtwork(for: track, imagePath: folderArtworkPath, requestDownload: requestDownload)
+            }
+            return nil
+        }
 
         if let image = await extractAndStoreArtwork(for: track.stableId, at: url) {
             return image
@@ -271,8 +386,13 @@ class ArtworkManager: ObservableObject {
         // Nothing was read. If that is only because the bytes have not landed
         // yet, keep waiting off to one side instead of answering "no cover" for
         // the rest of the session.
-        if isAwaitingCloudDownload(url) {
-            scheduleCloudArtworkRetryIfNeeded(for: track, at: url)
+        let awaitingCloud = await Task.detached(priority: .utility) {
+            ArtworkManager.isAwaitingCloudDownloadOffMain(url)
+        }.value
+        if awaitingCloud {
+            if requestDownload {
+                scheduleCloudArtworkRetryIfNeeded(for: track, at: url)
+            }
         } else {
             // The file was readable and has no cover. Do not ask it again.
             knownArtworkless.insert(track.stableId)
@@ -298,7 +418,19 @@ class ArtworkManager: ObservableObject {
         // Through localFileURL: an image in a linked folder needs its scope.
         let url = DatabaseManager.localFileURL(forStoredPath: imagePath)
         if requestDownload {
-            try? await CloudDownloadManager.shared.ensureLocal(url, downloadTimeout: 0)
+            do {
+                try await CloudDownloadManager.shared.ensureLocal(url, downloadTimeout: 0)
+            } catch CloudDownloadError.downloadPending {
+                scheduleCloudArtworkRetryIfNeeded(for: track, at: url)
+                return nil
+            } catch {
+                return nil
+            }
+        } else {
+            let local = await Task.detached(priority: .utility) {
+                CloudDownloadManager.isLocallyResident(url)
+            }.value
+            guard local else { return nil }
         }
 
         let maxPixelSize = Self.maxFullArtworkPixelSize
@@ -311,7 +443,10 @@ class ArtworkManager: ObservableObject {
             return image
         }
 
-        if isAwaitingCloudDownload(url) {
+        let awaitingCloud = await Task.detached(priority: .utility) {
+            ArtworkManager.isAwaitingCloudDownloadOffMain(url)
+        }.value
+        if awaitingCloud {
             // Not "no cover" - "not yet". A scan only notes it; drawing waits.
             if requestDownload {
                 scheduleCloudArtworkRetryIfNeeded(for: track, at: url)
@@ -420,7 +555,10 @@ class ArtworkManager: ObservableObject {
     /// rebuilds it.
     @discardableResult
     private func extractAndStoreArtwork(for stableId: String, at url: URL) async -> UIImage? {
-        guard let extracted = await extractArtwork(from: url) else { return nil }
+        guard await Self.extractionLimiter.acquire() else { return nil }
+        let extracted = await extractArtwork(from: url)
+        await Self.extractionLimiter.release()
+        guard let extracted else { return nil }
 
         let image = await Self.downsampledOffMain(extracted, maxPixelSize: Self.maxFullArtworkPixelSize)
         // Store in both caches
@@ -485,7 +623,7 @@ class ArtworkManager: ObservableObject {
     }
 
     /// True only for a cloud file whose bytes have genuinely not arrived yet.
-    private func isAwaitingCloudDownload(_ url: URL) -> Bool {
+    private nonisolated static func isAwaitingCloudDownloadOffMain(_ url: URL) -> Bool {
         guard let values = try? url.resourceValues(forKeys: [
             .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey
@@ -497,6 +635,10 @@ class ArtworkManager: ObservableObject {
         guard values.isUbiquitousItem == true else { return false }
         return values.ubiquitousItemDownloadingStatus != .current
             && !CloudDownloadManager.isLocallyResident(url)
+    }
+
+    private func isAwaitingCloudDownload(_ url: URL) -> Bool {
+        Self.isAwaitingCloudDownloadOffMain(url)
     }
 
     /// Small artwork for list rows and grid cells. Decoding and holding these
@@ -514,7 +656,7 @@ class ArtworkManager: ObservableObject {
             let thumbnail = await loadThumbnailFromDisk(artworkHash: artworkHash, maxPixelSize: maxPixelSize)
             Perf.end("Thumbnail miss (disk)", signpost)
             if let thumbnail {
-                thumbnailCache.setObject(thumbnail, forKey: key)
+                cacheThumbnail(thumbnail, forKey: key)
                 return thumbnail
             }
         }
@@ -524,8 +666,14 @@ class ArtworkManager: ObservableObject {
         defer { Perf.end("Thumbnail miss (extract)", signpost) }
         guard let fullImage = await getArtwork(for: track) else { return nil }
         let thumbnail = await Self.downsampledOffMain(fullImage, maxPixelSize: maxPixelSize)
-        thumbnailCache.setObject(thumbnail, forKey: key)
+        cacheThumbnail(thumbnail, forKey: key)
         return thumbnail
+    }
+
+    private func cacheThumbnail(_ image: UIImage, forKey key: NSString) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height }
+            ?? Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        thumbnailCache.setObject(image, forKey: key, cost: max(cost, 1))
     }
 
     private nonisolated func loadThumbnailFromDisk(artworkHash: String, maxPixelSize: CGFloat) async -> UIImage? {
@@ -538,6 +686,25 @@ class ArtworkManager: ObservableObject {
     /// Ceiling for artwork kept in memory or written to the disk cache; big
     /// enough for the full-screen player, ~10-30x smaller than raw embedded art
     private nonisolated static let maxFullArtworkPixelSize: CGFloat = 1024
+
+    /// Downsamples compressed image bytes directly via ImageIO without ever
+    /// allocating an uncompressed full-resolution bitmap (e.g. 4000x4000 = 64 MB).
+    nonisolated static func downsampledImage(from data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else {
+            return UIImage(data: data)
+        }
+        let thumbnailOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
+    }
 
     private nonisolated static func downsampledImage(at url: URL, maxPixelSize: CGFloat) -> UIImage? {
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
@@ -729,6 +896,32 @@ class ArtworkManager: ObservableObject {
         }
     }
 
+    /// Removes all cached album artwork from memory and disk (issue #133).
+    /// Covers are re-extracted on demand from the user's audio files.
+    func clearAllDiskCache() async {
+        pendingMappingSaveTask?.cancel()
+        pendingMappingSaveTask = nil
+        memoryCache.removeAllObjects()
+        thumbnailCache.removeAllObjects()
+        cachedTrackIds.removeAll()
+        knownArtworkless.removeAll()
+        artworkMapping.removeAll()
+
+        let cacheDir = diskCacheURL
+        let mappingURL = mappingFileURL
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if let files = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
+                for fileURL in files {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
+            try? fm.removeItem(at: mappingURL)
+        }.value
+
+        print("🗑️ Cleared all cached album artwork from disk")
+    }
+
     private nonisolated func extractArtwork(from url: URL) async -> UIImage? {
         let ext = url.pathExtension.lowercased()
 
@@ -788,7 +981,8 @@ class ArtworkManager: ObservableObject {
             let audioFile = try AudioFile(readingPropertiesAndMetadataFrom: url)
             let pictures = audioFile.metadata.attachedPictures
             let preferred = pictures.first(where: { $0.type == .frontCover }) ?? pictures.first
-            guard let preferred, let image = UIImage(data: preferred.imageData) else {
+            guard let preferred,
+                  let image = downsampledImage(from: preferred.imageData, maxPixelSize: maxFullArtworkPixelSize) else {
                 return nil
             }
             return image
@@ -799,33 +993,28 @@ class ArtworkManager: ObservableObject {
     }
 
     private nonisolated func extractMp3Artwork(from url: URL) async -> UIImage? {
-        return await withCheckedContinuation { continuation in
-            Task {
-                let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(url: url)
 
-                do {
-                    let metadata = try await asset.load(.commonMetadata)
+        do {
+            let metadata = try await asset.load(.commonMetadata)
 
-                    for item in metadata {
-                        if item.commonKey == .commonKeyArtwork {
-                            do {
-                                if let data = try await item.load(.dataValue),
-                                   let image = UIImage(data: data) {
-                                    continuation.resume(returning: image)
-                                    return
-                                }
-                            } catch {
-                                print("Failed to load artwork data: \(error)")
-                            }
+            for item in metadata {
+                if item.commonKey == .commonKeyArtwork {
+                    do {
+                        if let data = try await item.load(.dataValue),
+                           let image = Self.downsampledImage(from: data, maxPixelSize: Self.maxFullArtworkPixelSize) {
+                            return image
                         }
+                    } catch {
+                        print("Failed to load artwork data: \(error)")
                     }
-
-                    continuation.resume(returning: nil)
-                } catch {
-                    print("Failed to load MP3 metadata: \(error)")
-                    continuation.resume(returning: nil)
                 }
             }
+
+            return nil
+        } catch {
+            print("Failed to load MP3 metadata: \(error)")
+            return nil
         }
     }
 
@@ -833,41 +1022,19 @@ class ArtworkManager: ObservableObject {
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 do {
-                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                    // Read ONLY the FLAC PICTURE block via FileHandle inside
+                    // NSFileCoordinator instead of memory-mapping the whole file.
+                    let blocks = try AudioFileHeaderReader.readCoordinated(at: url) { readingURL in
+                        try AudioFileHeaderReader.readFLACMetadataBlocks(from: readingURL, includePicture: true)
+                    }
 
-                    if data.count < 42 {
-                        continuation.resume(returning: nil)
+                    if let pictureBlock = blocks.pictureBlock,
+                       let image = Self.parseFlacPictureBlock(data: pictureBlock, offset: 0, size: pictureBlock.count) {
+                        continuation.resume(returning: image)
                         return
                     }
 
-                    var offset = 4
-
-                    while offset < data.count {
-                        let blockHeader = data[offset]
-                        let isLast = (blockHeader & 0x80) != 0
-                        let blockType = blockHeader & 0x7F
-
-                        offset += 1
-
-                        guard offset + 3 <= data.count else { break }
-
-                        let blockSize = Int(data[offset]) << 16 | Int(data[offset + 1]) << 8 | Int(data[offset + 2])
-                        offset += 3
-
-                        if blockType == 6 { // PICTURE block
-                            if let image = Self.parseFlacPictureBlock(data: data, offset: offset, size: blockSize) {
-                                continuation.resume(returning: image)
-                                return
-                            }
-                        }
-
-                        offset += blockSize
-
-                        if isLast { break }
-                    }
-
                     continuation.resume(returning: nil)
-
                 } catch {
                     print("Failed to extract FLAC artwork: \(error)")
                     continuation.resume(returning: nil)
@@ -903,24 +1070,17 @@ class ArtworkManager: ObservableObject {
         let pictureLength = Int(data[pos]) << 24 | Int(data[pos + 1]) << 16 | Int(data[pos + 2]) << 8 | Int(data[pos + 3])
         pos += 4
 
-        guard pos + pictureLength <= data.count else { return nil }
+        guard pictureLength > 0 && pos + pictureLength <= data.count else { return nil }
 
-        // Extract picture data
+        // Extract picture data and downsample directly via ImageIO
         let pictureData = data.subdata(in: pos..<pos + pictureLength)
-        return UIImage(data: pictureData)
+        return downsampledImage(from: pictureData, maxPixelSize: maxFullArtworkPixelSize)
     }
 
     // MARK: - M4A/AAC Artwork Extraction
 
     /// Common-metadata artwork, for every container AVFoundation reads natively
     /// - MP4/M4A/AAC and RIFF WAV/AIFF alike.
-    ///
-    /// Deliberately the same reader the scanner uses to decide `hasEmbeddedArt`
-    /// (`parseWavMetadataSync`): the async `load(.commonMetadata)`, matched on
-    /// `commonKey`. The synchronous `asset.commonMetadata` this replaced is not
-    /// merely deprecated - it answers with whatever happens to be loaded, so it
-    /// can report no artwork on a file the scanner has already flagged as
-    /// having some. Detection and extraction now agree by construction.
     private nonisolated func extractAVAssetArtwork(from url: URL) async -> UIImage? {
         let asset = AVURLAsset(url: url)
 
@@ -929,7 +1089,7 @@ class ArtworkManager: ObservableObject {
 
             for item in commonMetadata where item.commonKey == .commonKeyArtwork {
                 if let data = try await item.load(.dataValue),
-                   let image = UIImage(data: data) {
+                   let image = Self.downsampledImage(from: data, maxPixelSize: Self.maxFullArtworkPixelSize) {
                     print("🎨 Extracted artwork via AVAsset: \(url.lastPathComponent)")
                     return image
                 }
@@ -947,24 +1107,27 @@ class ArtworkManager: ObservableObject {
 
     private nonisolated func extractDSDArtwork(from url: URL) async -> UIImage? {
         do {
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-
-            // For DSF files, try ID3v2 APIC frame extraction first
-            if url.pathExtension.lowercased() == "dsf" {
-                if let artwork = extractDSFArtworkFromID3(data: data, filename: url.lastPathComponent) {
-                    return artwork
-                }
+            // For DSF files, read ONLY the header + trailing ID3v2 tag via FileHandle.
+            if url.pathExtension.lowercased() == "dsf",
+               let header = try? AudioFileHeaderReader.readCoordinated(at: url, { readingURL in
+                   try AudioFileHeaderReader.readDSFHeaderAndID3(from: readingURL)
+               }),
+               let id3Data = header.id3Data,
+               let artwork = extractArtworkFromID3v2(data: id3Data, filename: url.lastPathComponent) {
+                return artwork
             }
 
-            // Fallback to binary signature search for both DSF and DFF files
+            // Fallback to bounded binary signature search (first 2MB only, no mmap)
+            let data = try AudioFileHeaderReader.readCoordinated(at: url) { readingURL in
+                try AudioFileHeaderReader.readPrefix(of: readingURL, maxBytes: 2_097_152)
+            }
             print("⚠️ No ID3v2 artwork found, searching for binary signatures in: \(url.lastPathComponent)")
 
             // Image signatures to look for
             let jpegSignature = Data([0xFF, 0xD8, 0xFF])
             let pngSignature = Data([0x89, 0x50, 0x4E, 0x47])
 
-            // Search for embedded images in DSD files
-            let searchRange = 0..<min(data.count, 2097152) // Search first 2MB
+            let searchRange = 0..<data.count
 
             // Look for JPEG images
             if let jpegRange = data.range(of: jpegSignature, in: searchRange) {
@@ -976,7 +1139,7 @@ class ArtworkManager: ObservableObject {
                     let endOffset = endRange.upperBound
                     let imageData = data.subdata(in: startOffset..<endOffset)
 
-                    if let image = UIImage(data: imageData) {
+                    if let image = Self.downsampledImage(from: imageData, maxPixelSize: Self.maxFullArtworkPixelSize) {
                         print("🎨 Extracted JPEG artwork from DSD file (binary search): \(url.lastPathComponent)")
                         return image
                     }
@@ -993,7 +1156,7 @@ class ArtworkManager: ObservableObject {
                     let endOffset = endRange.upperBound + 4 // Include CRC after IEND
                     let imageData = data.subdata(in: startOffset..<min(endOffset, data.count))
 
-                    if let image = UIImage(data: imageData) {
+                    if let image = Self.downsampledImage(from: imageData, maxPixelSize: Self.maxFullArtworkPixelSize) {
                         print("🎨 Extracted PNG artwork from DSD file (binary search): \(url.lastPathComponent)")
                         return image
                     }
@@ -1118,7 +1281,7 @@ class ArtworkManager: ObservableObject {
 
                 let imageData = frameData.subdata(in: frameOffset..<frameData.count)
 
-                if let image = UIImage(data: imageData) {
+                if let image = Self.downsampledImage(from: imageData, maxPixelSize: Self.maxFullArtworkPixelSize) {
                     print("✅ Successfully extracted artwork from ID3v2 APIC frame: \(filename)")
                     return image
                 } else {
@@ -1163,7 +1326,8 @@ class ArtworkManager: ObservableObject {
             let audioFile = try AudioFile(readingPropertiesAndMetadataFrom: url)
             let pictures = audioFile.metadata.attachedPictures
             let preferred = pictures.first(where: { $0.type == .frontCover }) ?? pictures.first
-            if let preferred, let image = UIImage(data: preferred.imageData) {
+            if let preferred,
+               let image = Self.downsampledImage(from: preferred.imageData, maxPixelSize: Self.maxFullArtworkPixelSize) {
                 print("✅ Extracted artwork via SFBAudioEngine metadata: \(url.lastPathComponent) (\(preferred.imageData.count) bytes)")
                 return image
             }
@@ -1171,9 +1335,11 @@ class ArtworkManager: ObservableObject {
             print("⚠️ SFBAudioEngine metadata read failed for \(url.lastPathComponent): \(error)")
         }
 
-        // Fallback: legacy Vorbis comment scan (works for single-page pictures)
+        // Fallback: bounded header read (first 2MB, no full-file mmap)
         do {
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let data = try AudioFileHeaderReader.readCoordinated(at: url) { readingURL in
+                try AudioFileHeaderReader.readPrefix(of: readingURL, maxBytes: 2_097_152)
+            }
             if let artwork = extractVorbisCommentArtwork(from: data, filename: url.lastPathComponent) {
                 return artwork
             }
@@ -1364,7 +1530,7 @@ class ArtworkManager: ObservableObject {
         // Extract picture data
         let pictureData = data.subdata(in: offset..<offset + actualPictureLength)
 
-        if let image = UIImage(data: pictureData) {
+        if let image = Self.downsampledImage(from: pictureData, maxPixelSize: Self.maxFullArtworkPixelSize) {
             print("✅ Successfully extracted \(mimeType) artwork from Vorbis comments: \(filename)")
             return image
         } else {

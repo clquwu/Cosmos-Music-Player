@@ -434,6 +434,10 @@
 "queue_full_list_from_search_description" = "При воспроизведении найденного трека ставить в очередь весь исходный список, а не только результаты поиска.";
 "split_artists_on_comma" = "Разделять исполнителей по запятым";
 "split_artists_on_comma_description" = "Считать «A, B» в теге исполнителя двумя исполнителями. По умолчанию выключено: запятые встречаются и внутри настоящих названий, например «Earth, Wind & Fire».";
+"fetch_artist_info" = "Загружать информацию об исполнителях";
+"fetch_artist_info_description" = "Автоматически загружать фото и биографии исполнителей из онлайн-источников. Если выключено, вместо них используются обложки ваших альбомов.";
+"show_mixes" = "Миксы";
+"show_mixes_description" = "Автоматически создаёт подборки «Для вас», «Вспомнить», «Микс по песне» и «Микс плейлиста» на основе медиатеки и истории прослушивания.";
 
 /* Дополнительная локализация интерфейса */
 "playlist_cover" = "Обложка плейлиста";
@@ -881,10 +885,72 @@
 "playlist_import_unreadable" = "Не удалось прочитать файл.";
 "playlist_import_empty" = "В этом плейлисте нет песен.";
 "playlist_importing" = "Импорт плейлиста…";
-"library_add_row_subtitle" = "Песни, папка или плейлист M3U";
+"library_add_row_subtitle" = "Файлы, папки или плейлисты";
 "settings_playback" = "Воспроизведение";
 "settings_siri_history" = "Siri и история";
 "settings_appearance_detail" = "Тема, цвет, фон";
 "settings_playback_detail" = "Эквалайзер, громкость, DSD, кнопки плеера";
-"settings_library_detail" = "Папки, сканирование, отображение";
+"settings_library_detail" = "Папки, сканирование, миксы, отображение";
 "settings_siri_history_detail" = "Голосовое управление, история прослушивания";
+
+"lyrics_source_format" = "Источник: %@";
+"lyrics_sources" = "Источники текстов";
+"lyrics_sources_priority" = "Онлайн-источники";
+"lyrics_sources_footer" = "Встроенные тексты и файлы .lrc рядом с песнями всегда используются первыми. Онлайн-источники проверяются в этом порядке с приоритетом синхронизированных текстов.";
+"lyrics_sources_reset_order" = "Сбросить порядок по умолчанию";
+"lyrics_clear_cache" = "Очистить кэш текстов";
+"lyrics_clear_cache_confirm" = "Очистить кэш";
+"lyrics_clear_cache_message" = "Сохранённые тексты будут удалены и загружены заново при следующем открытии.";
+"lyrics_clear_cache_footer" = "Очистите кэш, если хотите загрузить уже сохранённые песни из обновлённого списка источников.";
+"lyrics_source_desc_lrclib" = "Открытая база синхронизированных и обычных текстов";
+"lyrics_source_desc_lyricsplus" = "Пословные и построчные тексты из нескольких каталогов";
+"lyrics_source_desc_lrcred" = "Каталог расширенных пословных LRC-текстов";
+"lyrics_source_desc_unison" = "Тексты с таймингами от сообщества Better Lyrics";
+"lyrics_source_desc_netease" = "Обширный международный и азиатский каталог";
+"lyrics_source_desc_qqmusic" = "Обширный международный и азиатский каталог";
+"lyrics_source_desc_kugou" = "Резервный каталог синхронизированных текстов";
+"playback_speed" = "Скорость воспроизведения";
+"show_playback_speed_button" = "Показывать кнопку скорости";
+"playback_speed_normal" = "Обычная";
+"playback_speed_reset" = "Сбросить";
+"playback_speed_slower" = "Медленнее";
+"playback_speed_faster" = "Быстрее";
+"playback_speed_spoken_format" = "%@ раза";
+"playback_speed_unavailable" = "Этот трек всегда играет с обычной скоростью: у DSD, отправляемого на ЦАП (DoP), и многоканального звука скорость не меняется.";
+
+
+/* Storage & Cache */
+"storage_and_cache" = "Хранилище и кэш";
+"settings_storage_detail" = "Кэш обложек, данных артистов и текстов";
+"total_cached_data" = "Всего в кэше";
+"cache_categories" = "Кэшированные данные";
+"cache_artwork" = "Обложки альбомов";
+"cache_artwork_desc" = "Извлечённые обложки, перечитываются из файлов при необходимости";
+"cache_artist_photos" = "Фото артистов";
+"cache_artist_photos_desc" = "Загруженные аватары артистов";
+"cache_artist_metadata" = "Сведения об артистах";
+"cache_artist_metadata_desc" = "Кэшированные онлайн-профили артистов";
+"cache_lyrics" = "Тексты песен";
+"cache_lyrics_desc" = "Сохранённые тексты и пользовательские смещения тайминга";
+"cache_network_temp" = "Сеть и временные файлы";
+"cache_network_temp_desc" = "HTTP-кэш и временные экспорты";
+"clear_all_caches" = "Очистить весь кэш";
+"clear_all_caches_message" = "Будут удалены кэшированные обложки, фото и сведения об артистах, тексты песен и временные файлы. Ваши аудиофайлы, плейлисты, избранное и настройки не будут затронуты.";
+"cache_safety_footer" = "Очистка кэша освобождает место и не затрагивает аудиофайлы, плейлисты, избранное, пользовательские обложки и настройки.";
+
+/* Remove from Library */
+"remove" = "Убрать";
+"remove_from_library" = "Убрать из медиатеки";
+"remove_from_library_confirmation" = "Убрать «%@» из медиатеки? Аудиофайл останется на устройстве.";
+"remove_files_from_library_confirmation_message" = "Убрать %d трек(ов) из медиатеки? Аудиофайлы останутся на устройстве.";
+
+/* Cosmos Air */
+"interface_style" = "Стиль интерфейса";
+"style_expressive" = "Выразительный";
+"style_clean" = "Лаконичный";
+"player_bg_halo" = "Сияние";
+"air_pinned" = "Закреплённые";
+"air_collections" = "Коллекции";
+"queue_position" = "%d из %d";
+"expand_panel" = "Развернуть";
+"collapse_panel" = "Свернуть";

@@ -104,7 +104,7 @@ class StateManager: @unchecked Sendable {
             }
             
             let favoritesURL = appFolderURL.appendingPathComponent("favorites.json")
-            try saveJSONAtomically(favoritesState, to: favoritesURL)
+            try saveJSONAtomically(favoritesState, to: favoritesURL, coordinated: true)
             print("✅ Favorites saved to both local and iCloud")
         } catch {
             print("⚠️ Failed to save to iCloud, but local save succeeded: \(error)")
@@ -120,105 +120,54 @@ class StateManager: @unchecked Sendable {
     
     func loadFavorites() throws -> [String] {
         print("📂 StateManager: Loading favorites...")
-        
-        // Try loading from local Documents first (survives app reinstall)
+
+        // Prefer iCloud Drive first so edits from another device (e.g. Mac) are
+        // picked up instead of being shadowed by local cosmos-favorites.json (issue #121).
+        if let appFolderURL = getAppFolderURL() {
+            let favoritesURL = appFolderURL.appendingPathComponent("favorites.json")
+            print("📂 StateManager: Checking iCloud file at: \(favoritesURL.path)")
+
+            if ubiquitousItemExists(at: favoritesURL) {
+                do {
+                    let data = try readUbiquitousFile(at: favoritesURL)
+                    let decoder = JSONDecoder()
+                    decoder.dateDecodingStrategy = .iso8601
+                    let favoritesState = try decoder.decode(FavoritesState.self, from: data)
+                    print("☁️ Loaded favorites from iCloud: \(favoritesState.favorites.count) items")
+                    if !favoritesState.favorites.isEmpty {
+                        return favoritesState.favorites
+                    }
+                    print("📂 iCloud favorites file is empty, checking local backup...")
+                } catch {
+                    print("⚠️ Failed to load favorites from iCloud, falling back to local: \(error)")
+                }
+            } else {
+                print("📭 No iCloud favorites file found")
+            }
+        }
+
+        // Fall back to local Documents when iCloud is unavailable or empty
         let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let localFavoritesURL = documentsURL.appendingPathComponent("cosmos-favorites.json")
-        
         print("📂 StateManager: Checking local file at: \(localFavoritesURL.path)")
-        
+
         if FileManager.default.fileExists(atPath: localFavoritesURL.path) {
             do {
                 let data = try Data(contentsOf: localFavoritesURL)
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
                 let favoritesState = try decoder.decode(FavoritesState.self, from: data)
-                print("📱 Loaded favorites from local storage: \(favoritesState.favorites.count) items - \(favoritesState.favorites)")
-                
-                // If local file exists but has no favorites, still try iCloud as fallback
-                // (this handles the case where a new app installation created an empty local file)
-                if favoritesState.favorites.isEmpty {
-                    print("📂 Local file has 0 favorites, checking iCloud for any existing favorites...")
-                    // Don't return here - continue to iCloud fallback
-                } else {
-                    return favoritesState.favorites
-                }
+                print("📱 Loaded favorites from local storage: \(favoritesState.favorites.count) items")
+                return favoritesState.favorites
             } catch {
                 print("⚠️ Failed to load local favorites: \(error)")
             }
         } else {
             print("📂 StateManager: Local file does not exist")
         }
-        
-        // Fallback to iCloud Drive if local doesn't exist
-        guard let appFolderURL = getAppFolderURL() else {
-            print("📭 No favorites found (neither local nor iCloud)")
-            return []
-        }
-        
-        let favoritesURL = appFolderURL.appendingPathComponent("favorites.json")
-        print("📂 StateManager: Checking iCloud file at: \(favoritesURL.path)")
-        
-        guard FileManager.default.fileExists(atPath: favoritesURL.path) else {
-            print("📭 No iCloud favorites file found")
-            return []
-        }
-        
-        do {
-            // Check if this is an iCloud file and ensure it's downloaded
-            let resourceValues = try favoritesURL.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-            
-            if let isUbiquitous = resourceValues.isUbiquitousItem, isUbiquitous {
-                print("☁️ iCloud favorites file detected, checking download status...")
-                
-                if let downloadingStatus = resourceValues.ubiquitousItemDownloadingStatus {
-                    print("📊 iCloud favorites download status: \(downloadingStatus)")
-                    
-                    if downloadingStatus == .notDownloaded {
-                        print("🔽 iCloud favorites file needs downloading, starting download...")
-                        try FileManager.default.startDownloadingUbiquitousItem(at: favoritesURL)
-                        // No sleep here: startDownloadingUbiquitousItem only
-                        // requests the download, and the coordinated read below
-                        // already blocks until the file is available. The old
-                        // half-second Thread.sleep just stalled the caller -
-                        // on first launch that was the main thread.
-                    }
-                }
-            }
-            
-            // Use NSFileCoordinator for proper iCloud file access
-            var coordinatorError: NSError?
-            var data: Data?
-            
-            let coordinator = NSFileCoordinator()
-            coordinator.coordinate(readingItemAt: favoritesURL, options: .withoutChanges, error: &coordinatorError) { (url) in
-                do {
-                    data = try Data(contentsOf: url)
-                    print("☁️ Successfully read favorites from iCloud via NSFileCoordinator")
-                } catch {
-                    print("❌ Failed to read iCloud favorites via coordinator: \(error)")
-                }
-            }
-            
-            if let coordinatorError = coordinatorError {
-                print("❌ NSFileCoordinator error: \(coordinatorError)")
-                return []
-            }
-            
-            guard let favoritesData = data else {
-                print("❌ No data read from iCloud favorites file")
-                return []
-            }
-            
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let favoritesState = try decoder.decode(FavoritesState.self, from: favoritesData)
-            print("☁️ Loaded favorites from iCloud: \(favoritesState.favorites.count) items - \(favoritesState.favorites)")
-            return favoritesState.favorites
-        } catch {
-            print("❌ Failed to load favorites from iCloud: \(error)")
-            return []
-        }
+
+        print("📭 No favorites found (neither iCloud nor local)")
+        return []
     }
     
     // MARK: - Playlists
@@ -243,7 +192,7 @@ class StateManager: @unchecked Sendable {
             }
             
             let playlistURL = playlistsFolder.appendingPathComponent("playlist-\(playlist.slug).json")
-            try saveJSONAtomically(playlist, to: playlistURL)
+            try saveJSONAtomically(playlist, to: playlistURL, coordinated: true)
             print("✅ Playlist saved to both local and iCloud")
         } catch {
             print("⚠️ Failed to save playlist to iCloud, but local save succeeded: \(error)")
@@ -273,24 +222,25 @@ class StateManager: @unchecked Sendable {
         let playlistsFolder = appFolderURL.appendingPathComponent("playlists", isDirectory: true)
         let playlistURL = playlistsFolder.appendingPathComponent("playlist-\(slug).json")
 
-        guard FileManager.default.fileExists(atPath: playlistURL.path) else {
+        guard ubiquitousItemExists(at: playlistURL) else {
             return nil
         }
 
         do {
-            let data = try Data(contentsOf: playlistURL)
+            let data = try readUbiquitousFile(at: playlistURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let playlist = try decoder.decode(PlaylistState.self, from: data)
             return playlist
-        } catch {
-            print("⚠️ Failed to load playlist '\(slug)': \(error)")
-            // Try to load from local backup
+        } catch is DecodingError {
+            print("⚠️ Corrupted cloud playlist '\(slug)' - trying local backup")
             if let localPlaylist = try? loadPlaylistFromLocalDocuments(slug: slug) {
                 print("✅ Recovered playlist '\(slug)' from local backup")
                 return localPlaylist
             }
-            print("❌ Unable to recover playlist '\(slug)' from local backup")
+            throw StateManagerError.invalidData
+        } catch {
+            print("⚠️ Failed to load cloud playlist '\(slug)': \(error)")
             throw error
         }
     }
@@ -321,40 +271,69 @@ class StateManager: @unchecked Sendable {
             return []
         }
         
-        let playlistFiles = try FileManager.default.contentsOfDirectory(at: playlistsFolder, 
-                                                                       includingPropertiesForKeys: nil)
+        var dirCoordinatorError: NSError?
+        var dirResult: Result<[URL], Error> = .success([])
+        NSFileCoordinator().coordinate(readingItemAt: playlistsFolder, options: [], error: &dirCoordinatorError) { folderURL in
+            dirResult = Result {
+                try FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil)
+            }
+        }
+        if let dirCoordinatorError {
+            throw dirCoordinatorError
+        }
+        let rawEntries = try dirResult.get()
+
+        // Include both materialized `playlist-*.json` files and undownloaded
+        // `.playlist-*.json.icloud` placeholders so playlists created or evicted
+        // on another device are still discovered and fetched (issue #121).
+        var seenPaths = Set<String>()
+        var playlistFiles: [URL] = []
+        for entry in rawEntries {
+            let resolvedURL: URL?
+            if entry.pathExtension == "json" {
+                resolvedURL = entry
+            } else if let unplaceholder = unplaceholderURL(for: entry), unplaceholder.pathExtension == "json" {
+                resolvedURL = unplaceholder
+            } else {
+                resolvedURL = nil
+            }
+            if let resolvedURL, seenPaths.insert(resolvedURL.standardizedFileURL.path).inserted {
+                playlistFiles.append(resolvedURL)
+            }
+        }
         
         var playlists: [PlaylistState] = []
         var corruptedFiles: [URL] = []
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
-        for fileURL in playlistFiles where fileURL.pathExtension == "json" {
+        for fileURL in playlistFiles {
             do {
-                let data = try Data(contentsOf: fileURL)
+                let data = try readUbiquitousFile(at: fileURL)
                 let playlist = try decoder.decode(PlaylistState.self, from: data)
                 playlists.append(playlist)
-            } catch {
-                // Check for authentication errors
-                if let nsError = error as NSError? {
-                    if nsError.domain == NSPOSIXErrorDomain && nsError.code == 81 {
-                        print("🔐 Authentication required for playlist file: \(fileURL.lastPathComponent)")
-                        throw StateManagerError.iCloudNotAvailable
-                    }
-                }
-                print("⚠️ Failed to read playlist file \(fileURL.lastPathComponent): \(error)")
+            } catch is DecodingError {
+                print("⚠️ Corrupted playlist JSON \(fileURL.lastPathComponent)")
 
-                // Try to recover from local backup
+                // Only actual JSON corruption should fall back to local backup
+                // or quarantine — transient download/coordinator errors must
+                // never overwrite a newer iCloud file with a stale local copy.
                 let slug = fileURL.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "playlist-", with: "")
                 if let recoveredPlaylist = try? loadPlaylistFromLocalDocuments(slug: slug) {
                     print("✅ Recovered playlist from local backup: \(slug)")
                     playlists.append(recoveredPlaylist)
-                    // Try to repair cloud file
                     try? savePlaylist(recoveredPlaylist)
                 } else {
                     corruptedFiles.append(fileURL)
                     print("❌ Unable to recover playlist: \(fileURL.lastPathComponent)")
                 }
+            } catch {
+                if let nsError = error as NSError?,
+                   nsError.domain == NSPOSIXErrorDomain && nsError.code == 81 {
+                    print("🔐 Authentication required for playlist file: \(fileURL.lastPathComponent)")
+                    throw StateManagerError.iCloudNotAvailable
+                }
+                print("⚠️ Skipping unreadable cloud playlist \(fileURL.lastPathComponent) without overwriting: \(error)")
             }
         }
 
@@ -396,8 +375,21 @@ class StateManager: @unchecked Sendable {
             let playlistsFolder = appFolderURL.appendingPathComponent("playlists", isDirectory: true)
             let playlistURL = playlistsFolder.appendingPathComponent("playlist-\(slug).json")
             
-            if FileManager.default.fileExists(atPath: playlistURL.path) {
-                try FileManager.default.removeItem(at: playlistURL)
+            if ubiquitousItemExists(at: playlistURL) {
+                var coordinatorError: NSError?
+                var deleteError: Error?
+                NSFileCoordinator().coordinate(writingItemAt: playlistURL, options: .forDeleting, error: &coordinatorError) { targetURL in
+                    do {
+                        if FileManager.default.fileExists(atPath: targetURL.path) {
+                            try FileManager.default.removeItem(at: targetURL)
+                        }
+                    } catch {
+                        deleteError = error
+                    }
+                }
+                if let error = coordinatorError ?? deleteError {
+                    throw error
+                }
                 print("☁️ Playlist deleted from iCloud: \(playlistURL.path)")
             }
         } catch {
@@ -417,14 +409,125 @@ class StateManager: @unchecked Sendable {
     }
     
     // MARK: - Helper methods
-    
-    private func saveJSONAtomically<T: Codable>(_ object: T, to url: URL) throws {
+
+    func placeholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
+    func unplaceholderURL(for url: URL) -> URL? {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("."), name.hasSuffix(".icloud") else { return nil }
+        let stripped = String(name.dropFirst().dropLast(".icloud".count))
+        guard !stripped.isEmpty else { return nil }
+        return url.deletingLastPathComponent().appendingPathComponent(stripped)
+    }
+
+    private func ubiquitousItemExists(at url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+            || FileManager.default.fileExists(atPath: placeholderURL(for: url).path)
+    }
+
+    /// Reads an iCloud Drive state file through NSFileCoordinator after
+    /// ensuring iCloud has fetched the current version when the local copy is
+    /// stale (`.downloaded`) or a placeholder (`.notDownloaded`) (issue #121).
+    private func readUbiquitousFile(at url: URL) throws -> Data {
+        var targetURL = url
+        targetURL.removeAllCachedResourceValues()
+
+        let placeholder = placeholderURL(for: targetURL)
+        let isPlaceholderOnly = !FileManager.default.fileExists(atPath: targetURL.path)
+            && FileManager.default.fileExists(atPath: placeholder.path)
+
+        let values = try? targetURL.resourceValues(forKeys: [
+            .isUbiquitousItemKey,
+            .ubiquitousItemDownloadingStatusKey
+        ])
+        let needsDownload = isPlaceholderOnly
+            || (values?.isUbiquitousItem == true && values?.ubiquitousItemDownloadingStatus != .current)
+
+        if needsDownload {
+            let downloadURL = isPlaceholderOnly ? placeholder : targetURL
+            try FileManager.default.startDownloadingUbiquitousItem(at: downloadURL)
+
+            // startDownloadingUbiquitousItem is asynchronous. Wait briefly for
+            // `bird` to deliver the current version so NSFileCoordinator does
+            // not read a stale `.downloaded` local copy.
+            let deadline = Date().addingTimeInterval(6.0)
+            while Date() < deadline {
+                targetURL.removeAllCachedResourceValues()
+                if FileManager.default.fileExists(atPath: targetURL.path),
+                   let refreshed = try? targetURL.resourceValues(forKeys: [
+                       .isUbiquitousItemKey,
+                       .ubiquitousItemDownloadingStatusKey,
+                       .ubiquitousItemDownloadingErrorKey
+                   ]) {
+                    if let downloadError = refreshed.ubiquitousItemDownloadingError {
+                        throw downloadError
+                    }
+                    if refreshed.isUbiquitousItem != true
+                        || refreshed.ubiquitousItemDownloadingStatus == .current {
+                        break
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+
+            // If a newer cloud version was known to exist (`.downloaded`) and
+            // still hasn't reached `.current`, fail instead of returning stale
+            // bytes that a subsequent sync would write back over iCloud.
+            targetURL.removeAllCachedResourceValues()
+            let finalValues = try? targetURL.resourceValues(forKeys: [
+                .isUbiquitousItemKey,
+                .ubiquitousItemDownloadingStatusKey
+            ])
+            if finalValues?.isUbiquitousItem == true,
+               finalValues?.ubiquitousItemDownloadingStatus == .downloaded {
+                throw StateManagerError.staleCloudCopy
+            }
+        }
+
+        var coordinatorError: NSError?
+        var readResult: Result<Data, Error> = .failure(StateManagerError.fileNotFound)
+        NSFileCoordinator().coordinate(readingItemAt: targetURL, options: [], error: &coordinatorError) { readingURL in
+            readResult = Result { try Data(contentsOf: readingURL) }
+        }
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        return try readResult.get()
+    }
+
+    private func saveJSONAtomically<T: Codable>(_ object: T, to url: URL, coordinated: Bool = false) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .prettyPrinted
         encoder.dateEncodingStrategy = .iso8601
         
         let data = try encoder.encode(object)
-        
+
+        if coordinated {
+            // Write to temporaryDirectory so transient `.tmp` files are never
+            // created inside iCloud Drive, then replace through NSFileCoordinator.
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cosmos-\(UUID().uuidString).json")
+            try data.write(to: tempURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+
+            var coordinatorError: NSError?
+            var writeError: Error?
+            NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &coordinatorError) { targetURL in
+                do {
+                    _ = try FileManager.default.replaceItemAt(targetURL, withItemAt: tempURL)
+                } catch {
+                    writeError = error
+                }
+            }
+            if let error = coordinatorError ?? writeError {
+                throw error
+            }
+            return
+        }
+
         let tempURL = url.appendingPathExtension("tmp")
         try data.write(to: tempURL)
         _ = try FileManager.default.replaceItem(at: url, withItemAt: tempURL, 
@@ -479,7 +582,7 @@ extension StateManager {
             }
             
             let playerStateURL = appFolderURL.appendingPathComponent("player-state.json")
-            try saveJSONAtomically(playerState, to: playerStateURL)
+            try saveJSONAtomically(playerState, to: playerStateURL, coordinated: true)
             print("✅ Player state saved to both local and iCloud")
         } catch {
             print("⚠️ Failed to save player state to iCloud, but local save succeeded: \(error)")
@@ -526,54 +629,13 @@ extension StateManager {
         let playerStateURL = appFolderURL.appendingPathComponent("player-state.json")
         print("📂 StateManager: Checking iCloud player state at: \(playerStateURL.path)")
         
-        guard FileManager.default.fileExists(atPath: playerStateURL.path) else {
+        guard ubiquitousItemExists(at: playerStateURL) else {
             print("📭 No iCloud player state file found")
             return nil
         }
         
         do {
-            // Check if this is an iCloud file and ensure it's downloaded
-            let resourceValues = try playerStateURL.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-            
-            if let isUbiquitous = resourceValues.isUbiquitousItem, isUbiquitous {
-                print("☁️ iCloud player state file detected, checking download status...")
-                
-                if let downloadingStatus = resourceValues.ubiquitousItemDownloadingStatus {
-                    print("📊 iCloud player state download status: \(downloadingStatus)")
-                    
-                    if downloadingStatus == .notDownloaded {
-                        print("🔽 iCloud player state file needs downloading, starting download...")
-                        try FileManager.default.startDownloadingUbiquitousItem(at: playerStateURL)
-                        // See loadFavorites: the coordinated read below waits
-                        // for the file, so sleeping here only stalled the caller.
-                    }
-                }
-            }
-            
-            // Use NSFileCoordinator for proper iCloud file access
-            var coordinatorError: NSError?
-            var data: Data?
-            
-            let coordinator = NSFileCoordinator()
-            coordinator.coordinate(readingItemAt: playerStateURL, options: .withoutChanges, error: &coordinatorError) { (url) in
-                do {
-                    data = try Data(contentsOf: url)
-                    print("☁️ Successfully read player state from iCloud via NSFileCoordinator")
-                } catch {
-                    print("❌ Failed to read iCloud player state via coordinator: \(error)")
-                }
-            }
-            
-            if let coordinatorError = coordinatorError {
-                print("❌ NSFileCoordinator error: \(coordinatorError)")
-                return nil
-            }
-            
-            guard let playerStateData = data else {
-                print("❌ No data read from iCloud player state file")
-                return nil
-            }
-            
+            let playerStateData = try readUbiquitousFile(at: playerStateURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let playerState = try decoder.decode(PlayerState.self, from: playerStateData)
@@ -590,4 +652,5 @@ enum StateManagerError: Error {
     case iCloudNotAvailable
     case fileNotFound
     case invalidData
+    case staleCloudCopy
 }

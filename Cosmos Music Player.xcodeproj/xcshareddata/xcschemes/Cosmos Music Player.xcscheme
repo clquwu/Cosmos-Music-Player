@@ -34,6 +34,16 @@
             skipped = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "7E5700010000000000000002"
+               BuildableName = "CosmosMusicPlayerTests.xctest"
+               BlueprintName = "CosmosMusicPlayerTests"
+               ReferencedContainer = "container:Cosmos Music Player.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "7E57AB1E0000000000000002"
                BuildableName = "CosmosSiriTests.xctest"
                BlueprintName = "CosmosSiriTests"
