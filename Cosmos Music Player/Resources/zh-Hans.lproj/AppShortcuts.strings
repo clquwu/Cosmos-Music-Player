@@ -1,0 +1,57 @@
+/*
+  AppShortcuts.strings (Simplified Chinese)
+  Cosmos Music Player
+
+  Siri invocation phrases for the App Shortcuts declared in
+  CosmosAppShortcuts.swift. Keys must match the phrases exactly,
+  with ${applicationName} as the app-name placeholder.
+*/
+
+"Resume playback in ${applicationName}" = "在${applicationName}继续播放";
+"Resume my music in ${applicationName}" = "在${applicationName}继续播放我的音乐";
+"Continue playing in ${applicationName}" = "在${applicationName}继续播放";
+
+"Like this song in ${applicationName}" = "在${applicationName}喜欢这首歌";
+"Add this song to favorites in ${applicationName}" = "将这首歌添加到${applicationName}收藏";
+"Add this song to my favorites in ${applicationName}" = "将这首歌添加到我的${applicationName}收藏";
+"Add this song to Liked Songs in ${applicationName}" = "将这首歌添加到${applicationName}喜欢的歌曲";
+"Add the current song to favorites in ${applicationName}" = "将当前歌曲添加到${applicationName}收藏";
+
+"Make me a mix in ${applicationName}" = "在${applicationName}为我生成混音";
+"Generate a mix in ${applicationName}" = "在${applicationName}生成混音";
+"Play me something new in ${applicationName}" = "在${applicationName}放点新歌";
+
+"Play my liked songs in ${applicationName}" = "在${applicationName}播放我喜欢的歌曲";
+"Play my favorites in ${applicationName}" = "在${applicationName}播放我的收藏";
+"Play my favourite songs in ${applicationName}" = "在${applicationName}播放我最喜欢的歌曲";
+"Shuffle my liked songs in ${applicationName}" = "在${applicationName}随机播放我喜欢的歌曲";
+
+/* Voice coverage pass: mixes, song radio, player commands, sleep timer, shuffle, add to playlist */
+"Play my loved songs in ${applicationName}" = "在${applicationName}播放我喜爱的歌曲";
+"Play the songs I like in ${applicationName}" = "在${applicationName}播放我喜欢的歌";
+"Play ${mix} in ${applicationName}" = "在${applicationName}播放${mix}";
+"Play the ${mix} mix in ${applicationName}" = "在${applicationName}播放${mix}混音";
+"Play my mix ${mix} in ${applicationName}" = "在${applicationName}播放我的混音${mix}";
+"Play a mix made for me in ${applicationName}" = "在${applicationName}播放为我定制的混音";
+"Play my mixes in ${applicationName}" = "在${applicationName}播放我的混音";
+"Play a mix like this song in ${applicationName}" = "在${applicationName}播放类似这首歌的混音";
+"Play more like this in ${applicationName}" = "在${applicationName}播放更多类似歌曲";
+"Start a radio from this song in ${applicationName}" = "在${applicationName}从这首歌开始电台";
+"Play similar songs in ${applicationName}" = "在${applicationName}播放相似歌曲";
+"Play songs like this one in ${applicationName}" = "在${applicationName}播放像这样的歌";
+"${command} in ${applicationName}" = "在${applicationName}${command}";
+"${command} on ${applicationName}" = "用${applicationName}${command}";
+"${applicationName} ${command}" = "${applicationName}${command}";
+"Set a sleep timer in ${applicationName}" = "在${applicationName}设置睡眠定时";
+"Set a sleep timer for ${duration} in ${applicationName}" = "在${applicationName}设置${duration}睡眠定时";
+"Stop the music in ${duration} with ${applicationName}" = "${duration}后停止播放${applicationName}的音乐";
+"Sleep timer ${duration} in ${applicationName}" = "在${applicationName}定时${duration}后停止";
+"Shuffle my music in ${applicationName}" = "在${applicationName}随机播放我的音乐";
+"Shuffle my library in ${applicationName}" = "在${applicationName}随机播放我的资料库";
+"Shuffle all my songs in ${applicationName}" = "在${applicationName}随机播放全部歌曲";
+"Shuffle ${artist} in ${applicationName}" = "在${applicationName}随机播放${artist}";
+"Play ${artist} shuffled in ${applicationName}" = "在${applicationName}随机播放${artist}的歌曲";
+"Shuffle songs by ${artist} in ${applicationName}" = "在${applicationName}随机播放${artist}的歌";
+"Add this song to ${playlist} in ${applicationName}" = "将这首歌添加到${applicationName}的${playlist}";
+"Add this song to my ${playlist} playlist in ${applicationName}" = "将这首歌添加到${applicationName}的${playlist}播放列表";
+"Add the current song to ${playlist} in ${applicationName}" = "将当前歌曲添加到${applicationName}的${playlist}";

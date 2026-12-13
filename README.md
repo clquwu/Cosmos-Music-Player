@@ -8,7 +8,7 @@
 
 Cosmos Music Player is a high-quality music player that supports both iCloud Drive synchronization and local storage, giving users flexibility in how they manage their music. The app is built and designed for the iOS and Apple ecosystem with full CarPlay integration.
 
-A premium audiophile music player for iOS supporting FLAC, WAV, M4A, MP3, Opus, OGG, DSD, and DSF formats with advanced features including Apple CarPlay, DSD playback (DoP & PCM conversion), dual storage options (iCloud/local), playlist management, artist information integration, graphic equalizer, and multi-language support.
+A premium audiophile music player for iOS supporting FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, and DFF (DSD) formats with advanced features including Apple CarPlay, DSD playback (DoP & PCM conversion), dual storage options (iCloud/local), playlist management, artist information integration, graphic equalizer, and multi-language support.
 
 ## Features ✨
 
@@ -66,7 +66,7 @@ A premium audiophile music player for iOS supporting FLAC, WAV, M4A, MP3, Opus, 
 - "Dis Siri, joue [nom de chanson] sur Cosmos"
 
 ### 🌍 Internationalization
-- **Multi-Language Support**: English and French translations
+- **Multi-Language Support**: English, French, Russian, and Simplified Chinese translations
 - **Localized Interface**: Complete UI translation system
 - **Cultural Adaptation**: Proper pluralization and date formatting
 - **Easy Extension**: Modular system for adding new languages
@@ -232,13 +232,13 @@ You have two storage options:
 #### Option 1: iCloud Drive (Syncs Across Devices)
 1. Open Files app on your iOS device
 2. Navigate to "iCloud Drive" → "Cosmos Music Player"
-3. Add your FLAC, MP3, or WAV music files to this folder
+3. Add your audio files (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF) to this folder
 4. Files will sync to all your devices signed into the same iCloud account
 
 #### Option 2: Local Storage (This Device Only)
 1. Open Files app on your iOS device
 2. Navigate to "On My iPhone" → "Cosmos Music Player"
-3. Add your FLAC, MP3, or WAV music files to this folder
+3. Add your audio files (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF) to this folder
 4. Files remain on this device only (no iCloud required)
 
 **Mixed Storage**: You can use both methods simultaneously - the app will find and index music from both locations!
@@ -273,8 +273,10 @@ GraphicEQ format allows you to define frequency-specific gain adjustments for pr
 
 ### Language Settings
 The app automatically uses your device's language setting. Currently supported:
-- English (en)
-- French (fr)
+- English (`en`)
+- French (`fr`)
+- Russian (`ru`)
+- Simplified Chinese (`zh-Hans`)
 
 ## Dependencies 📦
 
@@ -290,39 +292,53 @@ The app automatically uses your device's language setting. Currently supported:
 - **Discogs API**: Comprehensive music database
 - **iCloud Drive API**: Cross-device synchronization
 
-## File Structure 📂
+## Key Source and Target Structure 📂
 
 ```
 Cosmos Music Player/
+├── AppIntents/         # Siri, App Shortcuts & Spotlight integration
 ├── Services/           # Core business logic services
 │   ├── AppCoordinator.swift
 │   ├── PlayerEngine.swift
-│   ├── EqualizerManager.swift
+│   ├── SFBAudioEngineManager.swift
+│   ├── EQManager.swift
 │   ├── DatabaseManager.swift
 │   ├── StateManager.swift
 │   ├── LibraryIndexer.swift
+│   ├── LyricsManager.swift
 │   ├── SpotifyAPI.swift
 │   ├── DiscogsAPI.swift
+│   ├── MusicBrainzAPI.swift
 │   └── HybridMusicAPI.swift
 ├── Views/              # SwiftUI views
+│   ├── HomeView.swift
+│   ├── Mixes.swift
 │   ├── Library/
 │   ├── Artists/
 │   ├── Albums/
 │   ├── Playlists/
 │   ├── Player/
-│   ├── Equalizer/
 │   └── Utility/
 ├── Models/             # Data models
 │   ├── DatabaseModels.swift
 │   ├── StateModels.swift
-│   ├── EqualizerModels.swift
-│   └── SettingsModels.swift
+│   ├── SettingsModels.swift
+│   ├── SFBTrack.swift
+│   └── WidgetData.swift
 ├── Helpers/            # Utility classes
 │   ├── LocalizationHelper.swift
-│   └── EnvironmentLoader.swift
+│   ├── EnvironmentLoader.swift
+│   └── String+CacheFilename.swift
 └── Resources/          # Localization files
     ├── en.lproj/
-    └── fr.lproj/
+    ├── fr.lproj/
+    ├── ru.lproj/
+    └── zh-Hans.lproj/
+
+PlayerWidget/           # Home Screen / Lock Screen widget extension
+Share/                  # Share extension for importing audio
+SiriIntentsExtension/   # Siri intents extension
+CosmosSiriTests/        # AppIntents & Spotlight UI tests
 ```
 
 # Contributing 🤝
@@ -469,7 +485,7 @@ To add new music APIs:
 To enhance audio features:
 
 1. Extend `PlayerEngine.swift` for core audio functionality
-2. Update `EqualizerManager.swift` for EQ-related features
+2. Update `EQManager.swift` for EQ-related features
 3. Ensure real-time processing maintains audio quality
 4. Test with various audio formats and sample rates
 5. Document any new audio processing capabilities
@@ -493,7 +509,7 @@ Thank you for contributing! 🚀
 **Music not appearing:**
 - For iCloud files: Check iCloud Drive is enabled and signed in
 - For local files: Ensure files are in the local "Cosmos Music Player" folder
-- Verify files are FLAC, MP3, or WAV format
+- Verify files are in a supported format (FLAC, MP3, WAV, M4A, AAC, Opus, OGG, OGA, DSF, DFF)
 - Try manual sync from the app
 - Check both iCloud Drive and "On My iPhone" locations
 
@@ -577,10 +593,6 @@ For issues, questions, or feature requests:
 - Check the troubleshooting section above
 - Ensure you have the latest version installed
 - Contact via email or Discord for direct support
-
-## License 📄
-
-This project is licensed under GNU - see the LICENSE file for details.
 
 ---
 
