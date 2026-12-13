@@ -37,7 +37,27 @@ struct PlaylistContextMenuItems: View {
     let onEdit: () -> Void
     let onDelete: () -> Void
 
+    private func playlistTracks() -> [Track] {
+        guard let playlistId = playlist.id else { return [] }
+        let ids = ((try? DatabaseManager.shared.getPlaylistItems(playlistId: playlistId)) ?? []).map(\.trackStableId)
+        return (try? DatabaseManager.shared.getTracksByStableIdsPreservingOrder(ids)) ?? []
+    }
+
     var body: some View {
+        Button {
+            PlayerEngine.shared.insertNext(playlistTracks())
+        } label: {
+            Label(Localized.playNext, systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        .disabled(!hasSongs)
+
+        Button {
+            PlayerEngine.shared.addToQueue(playlistTracks())
+        } label: {
+            Label(Localized.addToQueue, systemImage: "text.append")
+        }
+        .disabled(!hasSongs)
+
         if mixesEnabled, let playlistId = playlist.id {
             Button {
                 MixStore.shared.playPlaylistMix(playlistId: playlistId)
@@ -46,6 +66,8 @@ struct PlaylistContextMenuItems: View {
             }
             .disabled(!hasSongs)
         }
+
+        Divider()
 
         Button(action: onEdit) {
             Label(Localized.editPlaylist, systemImage: "pencil")
@@ -1180,6 +1202,12 @@ struct PlaylistDetailScreen: View {
                     PlaylistMoreMenu(
                         playlist: effectivePlaylist,
                         hasSongs: !tracks.isEmpty,
+                        onPlayNext: {
+                            PlayerEngine.shared.insertNext(sortedTracks)
+                        },
+                        onAddToQueue: {
+                            PlayerEngine.shared.addToQueue(sortedTracks)
+                        },
                         onEdit: {
                             withAnimation {
                                 isEditMode = true

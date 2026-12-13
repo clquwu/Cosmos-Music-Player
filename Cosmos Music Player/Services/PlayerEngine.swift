@@ -5480,37 +5480,48 @@ class PlayerEngine: NSObject, ObservableObject {
     }
 
     func addToQueue(_ track: Track) {
-        playbackQueue.append(track)
-        originalQueue.append(track.stableId)
+        addToQueue([track])
+    }
+
+    func addToQueue(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        playbackQueue.append(contentsOf: tracks)
+        originalQueue.append(contentsOf: tracks.map(\.stableId))
         queueDidChange()
     }
 
     func insertNext(_ track: Track) {
+        insertNext([track])
+    }
+
+    func insertNext(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
         let previousOriginalCount = originalQueue.count
         let insertIndex = min(currentIndex + 1, playbackQueue.count)
-        playbackQueue.insert(track, at: insertIndex)
+        playbackQueue.insert(contentsOf: tracks, at: insertIndex)
 
+        let stableIds = tracks.map(\.stableId)
         // Keep the un-shuffled order in step, or turning shuffle off would
         // rebuild the queue from a snapshot taken before this insert and drop
-        // the track the user just queued.
+        // the tracks the user just queued.
         if !isShuffled,
-           playbackQueue.count == previousOriginalCount + 1,
+           playbackQueue.count == previousOriginalCount + tracks.count,
            insertIndex <= previousOriginalCount {
             // Not shuffled, so the two lists are parallel and the row's own
             // position is the anchor. firstIndex(of:) below picks the FIRST
             // copy of the current song, which is the wrong one whenever the
             // same track sits in the queue more than once: "Play Next" from
-            // the second A in [A, B, A, C] queued the new track after the
-            // first A, so turning shuffle off moved it somewhere the user
+            // the second A in [A, B, A, C] queued the new tracks after the
+            // first A, so turning shuffle off moved them somewhere the user
             // never asked for.
-            originalQueue.insert(track.stableId, at: insertIndex)
+            originalQueue.insert(contentsOf: stableIds, at: insertIndex)
         } else if let anchor = originalQueue.firstIndex(of: currentTrack?.stableId ?? "") {
             // Shuffled: the two orders do not correspond position for
             // position, so the occurrence genuinely cannot be identified.
-            // Anchoring on the first copy at least keeps it adjacent.
-            originalQueue.insert(track.stableId, at: min(anchor + 1, originalQueue.count))
+            // Anchoring on the first copy at least keeps them adjacent.
+            originalQueue.insert(contentsOf: stableIds, at: min(anchor + 1, originalQueue.count))
         } else {
-            originalQueue.append(track.stableId)
+            originalQueue.append(contentsOf: stableIds)
         }
         queueDidChange()
     }

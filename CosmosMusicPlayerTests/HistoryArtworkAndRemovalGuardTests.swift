@@ -254,4 +254,50 @@ final class HistoryArtworkAndRemovalGuardTests: XCTestCase {
 
         FileCleanupManager.forgetAbsences([stillMissingTrack.stableId, reappearedId])
     }
+
+    // MARK: - PlayerEngine Batch Queueing (#122)
+
+    @MainActor
+    func testPlayerEngineBatchInsertNextAndAddToQueuePreserveOrder() {
+        let engine = PlayerEngine.shared
+        let savedQueue = engine.playbackQueue
+        let savedIndex = engine.currentIndex
+        let savedTrack = engine.currentTrack
+        let savedShuffled = engine.isShuffled
+        defer {
+            engine.playbackQueue = savedQueue
+            engine.currentIndex = savedIndex
+            engine.currentTrack = savedTrack
+            engine.isShuffled = savedShuffled
+        }
+
+        let a = makeTrack(stableId: "q-a", albumId: 1, path: "/tmp/qa.flac")
+        let b = makeTrack(stableId: "q-b", albumId: 1, path: "/tmp/qb.flac")
+        let c = makeTrack(stableId: "q-c", albumId: 1, path: "/tmp/qc.flac")
+        let next1 = makeTrack(stableId: "q-next-1", albumId: 2, path: "/tmp/qn1.flac")
+        let next2 = makeTrack(stableId: "q-next-2", albumId: 2, path: "/tmp/qn2.flac")
+        let tail1 = makeTrack(stableId: "q-tail-1", albumId: 3, path: "/tmp/qt1.flac")
+        let tail2 = makeTrack(stableId: "q-tail-2", albumId: 3, path: "/tmp/qt2.flac")
+
+        engine.isShuffled = false
+        engine.playbackQueue = [a, b, c]
+        engine.currentIndex = 0
+        engine.currentTrack = a
+
+        // Empty batches must be no-ops
+        engine.insertNext([])
+        engine.addToQueue([])
+        XCTAssertEqual(engine.playbackQueue.map(\.stableId), ["q-a", "q-b", "q-c"])
+
+        // Batch Play Next inserts immediately after currentIndex preserving order
+        engine.insertNext([next1, next2])
+        XCTAssertEqual(engine.playbackQueue.map(\.stableId), ["q-a", "q-next-1", "q-next-2", "q-b", "q-c"])
+
+        // Batch Add to Queue appends to the end preserving order
+        engine.addToQueue([tail1, tail2])
+        XCTAssertEqual(
+            engine.playbackQueue.map(\.stableId),
+            ["q-a", "q-next-1", "q-next-2", "q-b", "q-c", "q-tail-1", "q-tail-2"]
+        )
+    }
 }

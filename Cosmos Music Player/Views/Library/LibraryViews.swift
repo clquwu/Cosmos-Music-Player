@@ -1448,6 +1448,24 @@ struct TrackListView: View {
         selectedTracks = Set(sortedTracks.map { $0.stableId })
     }
 
+    private var orderedSelectedTracks: [Track] {
+        fullSortedTracks.filter { selectedTracks.contains($0.stableId) }
+    }
+
+    private func bulkPlayNext() {
+        let ordered = orderedSelectedTracks
+        guard !ordered.isEmpty else { return }
+        PlayerEngine.shared.insertNext(ordered)
+        exitBulkMode()
+    }
+
+    private func bulkAddToQueue() {
+        let ordered = orderedSelectedTracks
+        guard !ordered.isEmpty else { return }
+        PlayerEngine.shared.addToQueue(ordered)
+        exitBulkMode()
+    }
+
     // Selections survive a change of query, so these resolve ids against the
     // full list. Looking them up in the filtered list silently dropped every
     // song that the current query happens to hide.
@@ -1560,6 +1578,16 @@ struct TrackListView: View {
                         Button(action: { selectAll() }) {
                             Label(Localized.selectAll, systemImage: "checkmark.circle")
                         }
+                        Divider()
+                        Button(action: { bulkPlayNext() }) {
+                            Label(Localized.playNext, systemImage: "text.line.first.and.arrowtriangle.forward")
+                        }
+                        .disabled(selectedTracks.isEmpty)
+
+                        Button(action: { bulkAddToQueue() }) {
+                            Label(Localized.addToQueue, systemImage: "text.append")
+                        }
+                        .disabled(selectedTracks.isEmpty)
                         Divider()
                         Button(action: { bulkAddToLikedSongs() }) {
                             Label(isLikedSongsScreen ? Localized.removeFromLiked : Localized.addToLiked, systemImage: "heart.fill")

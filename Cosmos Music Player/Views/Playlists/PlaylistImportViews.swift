@@ -120,15 +120,32 @@ struct PlaylistImportMenuButton: View {
     }
 }
 
-/// The playlist page's "…" menu: Edit, Export Playlist (.m3u8), and Delete.
+/// The playlist page's "…" menu: Play Next, Add to Queue, Edit, Export Playlist (.m3u8), and Delete.
 struct PlaylistMoreMenu: View {
     let playlist: Playlist
     var hasSongs = true
+    var onPlayNext: (() -> Void)?
+    var onAddToQueue: (() -> Void)?
     var onEdit: (() -> Void)?
     var onDelete: (() -> Void)?
 
     var body: some View {
         Menu {
+            if let onPlayNext {
+                Button(action: onPlayNext) {
+                    Label(Localized.playNext, systemImage: "text.line.first.and.arrowtriangle.forward")
+                }
+                .disabled(!hasSongs)
+            }
+            if let onAddToQueue {
+                Button(action: onAddToQueue) {
+                    Label(Localized.addToQueue, systemImage: "text.append")
+                }
+                .disabled(!hasSongs)
+            }
+            if onPlayNext != nil || onAddToQueue != nil {
+                Divider()
+            }
             if let onEdit {
                 Button(action: onEdit) {
                     Label(Localized.edit, systemImage: "pencil")
