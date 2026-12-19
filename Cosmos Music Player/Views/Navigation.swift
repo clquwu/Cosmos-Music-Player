@@ -688,8 +688,11 @@ private struct DefaultSidebarPlacement: ViewModifier {
 /// status bar). No-op whenever the bar is already below the top safe area.
 @MainActor
 private enum NavigationBarSafeAreaRepair {
+    private static var isRepairing = false
+
     static func schedule() {
-        repair()
+        // Defer out of SwiftUI's onDismiss / onChange pass so forcing
+        // root layout doesn't re-enter SheetBridge.preferencesDidChange(_:).
         DispatchQueue.main.async { repair() }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))
@@ -698,6 +701,10 @@ private enum NavigationBarSafeAreaRepair {
     }
 
     static func repair() {
+        guard !isRepairing else { return }
+        isRepairing = true
+        defer { isRepairing = false }
+
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows where window.isKeyWindow || !window.isHidden {
