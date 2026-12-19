@@ -16,8 +16,10 @@ struct EQSettingsSheet: View {
             EQSettingsView()
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(Localized.done) {
+                        Button {
                             dismiss()
+                        } label: {
+                            Label(Localized.done, systemImage: "checkmark")
                         }
                     }
                 }
