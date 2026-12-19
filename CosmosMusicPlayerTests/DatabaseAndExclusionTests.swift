@@ -105,6 +105,122 @@ final class DatabaseAndExclusionTests: XCTestCase {
         XCTAssertEqual(items.map(\.trackStableId), [newId])
     }
 
+    func testMigrateTrackStableIdMergesDuplicatePlaylistEntry() throws {
+        let db = DatabaseManager.shared
+        let oldId = "unittest_dup_old_\(UUID().uuidString)"
+        let newId = "unittest_dup_new_\(UUID().uuidString)"
+        createdTrackStableIds.append(contentsOf: [oldId, newId])
+
+        let oldTrack = Track(
+            id: nil,
+            stableId: oldId,
+            albumId: nil,
+            artistId: nil,
+            title: "Duplicate Song",
+            trackNo: 1,
+            discNo: 1,
+            durationMs: 180_000,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            channels: 2,
+            path: "/Documents/Inbox/Duplicate.flac",
+            fileSize: 2048
+        )
+        let newTrack = Track(
+            id: nil,
+            stableId: newId,
+            albumId: nil,
+            artistId: nil,
+            title: "Duplicate Song",
+            trackNo: 1,
+            discNo: 1,
+            durationMs: 180_000,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            channels: 2,
+            path: "/Documents/Duplicate.flac",
+            fileSize: 2048
+        )
+        try db.upsertTrack(oldTrack)
+        try db.upsertTrack(newTrack)
+
+        let playlist = try db.createPlaylist(title: "Dup Migration Test \(UUID().uuidString.prefix(6))")
+        let playlistId = try XCTUnwrap(playlist.id)
+        createdPlaylistIds.append(playlistId)
+
+        // Both old and new IDs exist in the same playlist before migration
+        try db.addToPlaylist(playlistId: playlistId, trackStableId: oldId)
+        try db.addToPlaylist(playlistId: playlistId, trackStableId: newId)
+
+        try db.migrateTrackStableIdAndPath(
+            oldStableId: oldId,
+            newStableId: newId,
+            newPath: "/Documents/Duplicate.flac"
+        )
+
+        let items = try db.getPlaylistItems(playlistId: playlistId)
+        XCTAssertEqual(
+            items.map(\.trackStableId),
+            [newId],
+            "Merging old and new stable IDs must not leave duplicate playlist_item rows"
+        )
+    }
+
+    func testUpsertTrackPathDuplicateMergesPlaylistEntryWithoutDuplicates() throws {
+        let db = DatabaseManager.shared
+        let oldId = "unittest_upsert_old_\(UUID().uuidString)"
+        let newId = "unittest_upsert_new_\(UUID().uuidString)"
+        createdTrackStableIds.append(contentsOf: [oldId, newId])
+
+        let oldTrack = Track(
+            id: nil,
+            stableId: oldId,
+            albumId: nil,
+            artistId: nil,
+            title: "Same Path Song",
+            trackNo: 1,
+            discNo: 1,
+            durationMs: 180_000,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            channels: 2,
+            path: "/private/var/mobile/Documents/SamePath.flac",
+            fileSize: 2048
+        )
+        try db.upsertTrack(oldTrack)
+
+        let playlist = try db.createPlaylist(title: "Upsert Dup Test \(UUID().uuidString.prefix(6))")
+        let playlistId = try XCTUnwrap(playlist.id)
+        createdPlaylistIds.append(playlistId)
+
+        try db.addToPlaylist(playlistId: playlistId, trackStableId: oldId)
+        try db.addToPlaylist(playlistId: playlistId, trackStableId: newId)
+
+        let newTrack = Track(
+            id: nil,
+            stableId: newId,
+            albumId: nil,
+            artistId: nil,
+            title: "Same Path Song",
+            trackNo: 1,
+            discNo: 1,
+            durationMs: 180_000,
+            sampleRate: 44_100,
+            bitDepth: 16,
+            channels: 2,
+            path: "/var/mobile/Documents/SamePath.flac",
+            fileSize: 2048
+        )
+        try db.upsertTrack(newTrack)
+
+        let items = try db.getPlaylistItems(playlistId: playlistId)
+        XCTAssertEqual(
+            items.map(\.trackStableId),
+            [newId],
+            "Upserting a canonical-path duplicate must not leave duplicate playlist_item rows"
+        )
+    }
+
     // MARK: - Favorites CRUD
 
     func testFavoritesAddRemoveAndBatchInsert() throws {

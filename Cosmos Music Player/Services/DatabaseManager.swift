@@ -916,21 +916,7 @@ class DatabaseManager: @unchecked Sendable {
                         let keep = sorted.first!
 
                         for duplicate in sorted.dropFirst() {
-                            try db.execute(
-                                sql: "UPDATE OR IGNORE favorite SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(
-                                sql: "UPDATE playlist_item SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(
-                                sql: "UPDATE OR IGNORE track_artist SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(sql: "DELETE FROM favorite WHERE track_stable_id = ?", arguments: [duplicate.stableId])
-                            try db.execute(sql: "DELETE FROM playlist_item WHERE track_stable_id = ?", arguments: [duplicate.stableId])
-                            try db.execute(sql: "DELETE FROM track_artist WHERE track_stable_id = ?", arguments: [duplicate.stableId])
+                            try self.mergeTrackReferences(db: db, from: duplicate.stableId, to: keep.stableId)
                             try Track.filter(Column("id") == duplicate.id).deleteAll(db)
                         }
 
@@ -1062,6 +1048,26 @@ class DatabaseManager: @unchecked Sendable {
                 print("✅ Database: Created UNIQUE index on track.stable_id")
             } catch {
                 print("⚠️ Database migration: Failed to create UNIQUE index on stable_id: \(error)")
+            }
+
+            // Clean up any pre-existing duplicate playlist entries before enforcing uniqueness
+            do {
+                try db.execute(sql: """
+                    DELETE FROM playlist_item AS p
+                    WHERE EXISTS (
+                        SELECT 1 FROM playlist_item AS earlier
+                        WHERE earlier.playlist_id = p.playlist_id
+                          AND earlier.track_stable_id = p.track_stable_id
+                          AND (
+                              earlier.position < p.position
+                              OR (earlier.position = p.position AND earlier.rowid < p.rowid)
+                          )
+                    )
+                """)
+                try db.execute(sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlist_item_unique_track ON playlist_item(playlist_id, track_stable_id)")
+                print("✅ Database: Created UNIQUE index on playlist_item(playlist_id, track_stable_id)")
+            } catch {
+                print("⚠️ Database migration: Failed to enforce unique playlist_item index: \(error)")
             }
         }
 
@@ -1217,6 +1223,18 @@ class DatabaseManager: @unchecked Sendable {
         try db.execute(
             sql: "UPDATE OR IGNORE favorite SET track_stable_id = ? WHERE track_stable_id = ?",
             arguments: [newStableId, oldStableId]
+        )
+        // Drop oldStableId from any playlist that already contains newStableId,
+        // since PRIMARY KEY (playlist_id, position) will not trigger OR IGNORE.
+        try db.execute(
+            sql: """
+                DELETE FROM playlist_item
+                WHERE track_stable_id = ?
+                  AND playlist_id IN (
+                      SELECT playlist_id FROM playlist_item WHERE track_stable_id = ?
+                  )
+                """,
+            arguments: [oldStableId, newStableId]
         )
         try db.execute(
             sql: "UPDATE OR IGNORE playlist_item SET track_stable_id = ? WHERE track_stable_id = ?",
@@ -3038,7 +3056,9 @@ class DatabaseManager: @unchecked Sendable {
                 .filter(Column("playlist_id") == playlistId)
                 .deleteAll(db)
 
-            for (index, trackId) in trackStableIds.enumerated() {
+            var seen = Set<String>()
+            let uniqueTrackIds = trackStableIds.filter { seen.insert($0).inserted }
+            for (index, trackId) in uniqueTrackIds.enumerated() {
                 let item = PlaylistItem(playlistId: playlistId, position: index, trackStableId: trackId)
                 try item.insert(db)
             }
