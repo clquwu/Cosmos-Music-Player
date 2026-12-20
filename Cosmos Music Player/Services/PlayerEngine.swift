@@ -192,6 +192,47 @@ class PlayerEngine: NSObject, ObservableObject {
 
     private var seekTimeOffset: TimeInterval = 0
     private var lastSampleRate: Double = 0
+    private var lastChannelCount: AVAudioChannelCount = 0
+    private var lastCommonFormat: AVAudioCommonFormat = .otherFormat
+    private var lastIsInterleaved: Bool = false
+    private var nativeTransportFadeTask: Task<Void, Never>?
+    private var nativeTransportFadeGeneration: UInt64 = 0
+
+    private func cancelNativeTransportFade() {
+        nativeTransportFadeGeneration &+= 1
+        nativeTransportFadeTask?.cancel()
+        nativeTransportFadeTask = nil
+    }
+
+    private func rampNativeMixerVolume(
+        from startVolume: Float,
+        to endVolume: Float,
+        durationMs: Int = 18,
+        completion: (@MainActor () -> Void)? = nil
+    ) {
+        cancelNativeTransportFade()
+        guard hasSetupAudioEngine else {
+            completion?()
+            return
+        }
+        let generation = nativeTransportFadeGeneration
+        let steps = 6
+        let stepNs = UInt64(max(1, durationMs / steps)) * 1_000_000
+        audioEngine.mainMixerNode.outputVolume = startVolume
+
+        nativeTransportFadeTask = Task { @MainActor [weak self] in
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard let self, self.nativeTransportFadeGeneration == generation, !Task.isCancelled else { return }
+                guard self.hasSetupAudioEngine else { return }
+                let fraction = Float(step) / Float(steps)
+                self.audioEngine.mainMixerNode.outputVolume = startVolume + (endVolume - startVolume) * fraction
+            }
+            guard let self, self.nativeTransportFadeGeneration == generation, !Task.isCancelled else { return }
+            self.nativeTransportFadeTask = nil
+            completion?()
+        }
+    }
 
     private lazy var audioEngine = AVAudioEngine()
     private lazy var playerNode = AVAudioPlayerNode()
@@ -474,6 +515,9 @@ class PlayerEngine: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        // Install the output-node connect guard early so both native and SFB
+        // AVAudioEngine sessions are protected against transient 0 Hz route changes.
+        ObjCExceptionCatcher.installAudioEngineOutputConnectGuard()
         sfbAudioManager.onPlaybackEnded = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.handleSFBPlaybackEnded()
@@ -652,25 +696,36 @@ class PlayerEngine: NSObject, ObservableObject {
             setupAudioEngine(with: format)
             if let format = format {
                 lastSampleRate = format.sampleRate
+                lastChannelCount = format.channelCount
+                lastCommonFormat = format.commonFormat
+                lastIsInterleaved = format.isInterleaved
             }
         } else if let format = format {
-            // Check if sample rate has changed - if so, force reconfiguration
-            if abs(format.sampleRate - lastSampleRate) > 0.1 {
-                print("📊 Sample rate changed from \(lastSampleRate)Hz to \(format.sampleRate)Hz - forcing reconfiguration")
+            // Reconfigure whenever sample rate, channel count, or PCM layout changes.
+            let sampleRateChanged = abs(format.sampleRate - lastSampleRate) > 0.1
+            let channelCountChanged = format.channelCount != lastChannelCount
+            let layoutChanged = format.commonFormat != lastCommonFormat || format.isInterleaved != lastIsInterleaved
+            if sampleRateChanged || channelCountChanged || layoutChanged {
+                print("📊 Audio format changed (\(lastSampleRate)Hz/\(lastChannelCount)ch -> \(format.sampleRate)Hz/\(format.channelCount)ch) - forcing reconfiguration")
                 reconfigureAudioEngineForNewFormat(format)
                 lastSampleRate = format.sampleRate
+                lastChannelCount = format.channelCount
+                lastCommonFormat = format.commonFormat
+                lastIsInterleaved = format.isInterleaved
 
-                // Reset timing state completely when sample rate changes
-                seekTimeOffset = 0
-                playbackTime = 0
-                lastControlCenterUpdate = 0
+                if sampleRateChanged {
+                    // Reset timing state completely when sample rate changes
+                    seekTimeOffset = 0
+                    playbackTime = 0
+                    lastControlCenterUpdate = 0
 
-                // Stop and restart playback timer to ensure proper timing with new sample rate
-                stopPlaybackTimer()
-                if isPlaying {
-                    startPlaybackTimer()
+                    // Stop and restart playback timer to ensure proper timing with new sample rate
+                    stopPlaybackTimer()
+                    if isPlaying {
+                        startPlaybackTimer()
+                    }
+                    print("🔄 Reset timing state and timer for new sample rate")
                 }
-                print("🔄 Reset timing state and timer for new sample rate")
             }
         }
     }
@@ -698,14 +753,19 @@ class PlayerEngine: NSObject, ObservableObject {
     private func startEngineAndScheduleSegment(
         from startFrame: AVAudioFramePosition,
         file: AVAudioFile,
-        context: String
+        context: String,
+        startMuted: Bool = false
     ) -> Bool {
         let format = file.processingFormat
 
         // Every fresh schedule plays the current track, so it plays at the
         // current track's level - including a seek back into a song whose
         // successor's level had already been switched in at the boundary.
-        setNativeLevellingGain(levellingGain(for: currentTrack))
+        let targetGain = levellingGain(for: currentTrack)
+        nativeLevellingGain = targetGain
+        if hasSetupAudioEngine {
+            audioEngine.mainMixerNode.outputVolume = startMuted ? 0 : targetGain
+        }
 
         // A configuration change we could not act on when it arrived means the
         // first attempt is certain to fail. Skip it rather than paying for a
@@ -717,19 +777,38 @@ class PlayerEngine: NSObject, ObservableObject {
         }
         nativeGraphNeedsReconfiguration = false
 
-        for attempt in firstAttempt..<3 {
+        for attempt in firstAttempt..<4 {
             switch attempt {
             case 1:
                 print("♻️ \(context): rewiring the audio graph for the current route")
                 reconfigureAudioEngineForNewFormat(format)
             case 2:
-                // A rebuilt graph on the same engine can inherit the stale
-                // hardware negotiation. A fresh AVAudioEngine cannot.
-                print("♻️ \(context): recreating the audio engine for the current route")
+                // Drop optional DSP units (time-pitch & reverb) on a fresh engine
+                // so Hi-Res 96 kHz / 192 kHz FLAC/ALAC files still play with EQ (#145).
+                print("♻️ \(context): recreating audio engine without optional DSP units")
                 resetAudioEngineForNative()
-                ensureAudioEngineSetup(with: format)
+                hasSetupAudioEngine = true
+                setupAudioEngine(with: format, includeTimePitch: false, includeReverb: false, bypassEQ: false)
+                lastSampleRate = format.sampleRate
+                lastChannelCount = format.channelCount
+                lastCommonFormat = format.commonFormat
+                lastIsInterleaved = format.isInterleaved
+            case 3:
+                // Last-resort direct graph: playerNode -> mainMixerNode
+                print("♻️ \(context): recreating direct audio graph (bypassing EQ)")
+                resetAudioEngineForNative()
+                hasSetupAudioEngine = true
+                setupAudioEngine(with: format, includeTimePitch: false, includeReverb: false, bypassEQ: true)
+                lastSampleRate = format.sampleRate
+                lastChannelCount = format.channelCount
+                lastCommonFormat = format.commonFormat
+                lastIsInterleaved = format.isInterleaved
             default:
                 break
+            }
+
+            if hasSetupAudioEngine {
+                audioEngine.mainMixerNode.outputVolume = startMuted ? 0 : targetGain
             }
 
             if !audioEngine.isRunning {
@@ -758,7 +837,12 @@ class PlayerEngine: NSObject, ObservableObject {
         return false
     }
 
-    private func reconfigureAudioEngineForNewFormat(_ format: AVAudioFormat) {
+    private func reconfigureAudioEngineForNewFormat(
+        _ format: AVAudioFormat,
+        includeTimePitch: Bool = true,
+        includeReverb: Bool = true,
+        bypassEQ: Bool = false
+    ) {
         // Force reconfiguration for new sample rate - stop engine if needed
         let wasRunning = audioEngine.isRunning
         if wasRunning {
@@ -769,13 +853,18 @@ class PlayerEngine: NSObject, ObservableObject {
         // Disconnect all nodes to rebuild the graph
         audioEngine.disconnectNodeInput(audioEngine.mainMixerNode)
         audioEngine.disconnectNodeInput(playerNode)
-        // Reconnect: playerNode -> time pitch -> EQ -> mainMixerNode
-        connectNativeProcessingChain(format: format)
+        // Reconnect processing chain
+        connectNativeProcessingChain(
+            format: format,
+            includeTimePitch: includeTimePitch,
+            includeReverb: includeReverb,
+            bypassEQ: bypassEQ
+        )
         audioEngine.prepare()
         // Stamped before the restart below, so the notification that restart
         // provokes falls inside the window.
         lastSelfInducedGraphRebuildAt = Date()
-        print("✅ Audio engine reconfigured with EQ for sample rate: \(format.sampleRate)Hz")
+        print("✅ Audio engine reconfigured for sample rate: \(format.sampleRate)Hz")
         // Restart engine if it was running
         if wasRunning {
             do {
@@ -806,11 +895,13 @@ class PlayerEngine: NSObject, ObservableObject {
         // start it again, and switching back to native playback rebuilds the
         // whole graph through resetAudioEngineForNative() anyway.
         guard !usingSFBEngine, hasSetupAudioEngine else {
-            if audioEngine.isRunning {
-                audioEngine.stop()
+            if hasSetupAudioEngine {
+                if audioEngine.isRunning {
+                    audioEngine.stop()
+                }
+                eqManager.rebuildNativeEQNode()
+                audioEngine.prepare()
             }
-            eqManager.rebuildNativeEQNode()
-            audioEngine.prepare()
             return
         }
 
@@ -939,17 +1030,27 @@ class PlayerEngine: NSObject, ObservableObject {
         return startPlayerNode()
     }
 
-    private func setupAudioEngine(with format: AVAudioFormat? = nil) {
+    private func setupAudioEngine(
+        with format: AVAudioFormat? = nil,
+        includeTimePitch: Bool = true,
+        includeReverb: Bool = true,
+        bypassEQ: Bool = false
+    ) {
         audioEngine.attach(playerNode)
         // Set up EQ manager with the audio engine
         eqManager.setAudioEngine(audioEngine)
-        // Connect playerNode -> time pitch -> EQ -> mainMixerNode.
+        // Connect playerNode -> (optional time pitch) -> EQ -> (optional reverb) -> mainMixerNode.
         // AVAudioEngine owns the mainMixerNode -> outputNode connection and
         // negotiates that format with the current hardware route. Supplying
         // the mixer's format to the output node can raise an Objective-C
         // exception when CarPlay is fixed at a different sample rate from the
         // source file.
-        connectNativeProcessingChain(format: format)
+        connectNativeProcessingChain(
+            format: format,
+            includeTimePitch: includeTimePitch,
+            includeReverb: includeReverb,
+            bypassEQ: bypassEQ
+        )
         // Every engine this class builds - a route recovery, a CarPlay
         // takeover, a media-services reset - comes with a fresh mixer at
         // unity, so volume levelling has to be put back on it here.
@@ -1853,7 +1954,7 @@ class PlayerEngine: NSObject, ObservableObject {
                 usingSFBEngine = false
                 audioFile = nil
                 print("🛑 Released SFBAudioEngine player due to memory pressure")
-            } else {
+            } else if hasSetupAudioEngine {
                 audioEngine.stop()
                 playerNode.stop()
                 print("🛑 Stopped audio engine due to memory pressure")
@@ -2308,6 +2409,9 @@ class PlayerEngine: NSObject, ObservableObject {
         hasSetupAudioEngine = false
         nativeGraphNeedsReconfiguration = false
         lastSampleRate = 0
+        lastChannelCount = 0
+        lastCommonFormat = .otherFormat
+        lastIsInterleaved = false
         hasSetupAudioSession = false
         hasSetupRemoteCommands = false
         hasSetupAudioSessionNotifications = false
@@ -2772,23 +2876,50 @@ class PlayerEngine: NSObject, ObservableObject {
                     throw error
                 }
             } else {
-                // Use your existing native implementation for FLAC, MP3, WAV, AAC
+                // Use native AVAudioEngine for FLAC, MP3, WAV, M4A/ALAC, AAC —
+                // with automatic fallback to SFBAudioEngine if AVAudioFile
+                // rejects a valid file (e.g. ID3-prepended FLAC or certain
+                // 24-bit / 96 kHz Hi-Res FLAC/ALAC containers, issue #145).
                 usingSFBEngine = false
 
+                var loadedNativeFile: AVAudioFile?
                 if let preloadedAudioFile = takePreloadedAudioFile(for: track) {
+                    loadedNativeFile = preloadedAudioFile
                     audioFile = preloadedAudioFile
                     print("⚡ Using preloaded native audio file: \(url.lastPathComponent)")
                 } else {
-                    let loadedAudioFile = try await openNativeAudioFile(at: url, qos: .userInitiated)
-                    guard isCurrentLoad(generation) else { return false }
-                    audioFile = loadedAudioFile
+                    do {
+                        let opened = try await openNativeAudioFile(at: url, qos: .userInitiated)
+                        guard isCurrentLoad(generation) else { return false }
+                        loadedNativeFile = opened
+                        audioFile = opened
+                    } catch {
+                        guard isCurrentLoad(generation) else { return false }
+                        print("⚠️ Native AVAudioFile failed for \(url.lastPathComponent) (\(error.localizedDescription)) - falling back to SFBAudioEngine")
+                        stopNativeEngineForSFBHandover()
+                        try Task.checkCancellation()
+                        try await sfbAudioManager.load(url: url)
+                        guard isCurrentLoad(generation) else {
+                            if sfbAudioManager.loadedURL?.standardizedFileURL == url.standardizedFileURL,
+                               !playbackIdentity(currentTrack?.stableId, matches: track.stableId) {
+                                sfbAudioManager.stop()
+                            }
+                            return false
+                        }
+                        usingSFBEngine = true
+                        audioFile = nil
+                        duration = sfbAudioManager.duration
+                        isPlaying = false
+                        print("✅ SFBAudioEngine fallback loaded \(url.lastPathComponent) (duration=\(duration)s)")
+                    }
                 }
 
-                guard let audioFile = audioFile else {
-                    throw PlayerError.invalidAudioFile
+                if !usingSFBEngine {
+                    guard let loadedNativeFile else {
+                        throw PlayerError.invalidAudioFile
+                    }
+                    duration = Double(loadedNativeFile.length) / loadedNativeFile.processingFormat.sampleRate
                 }
-
-                duration = Double(audioFile.length) / audioFile.processingFormat.sampleRate
             }
 
             guard isCurrentLoad(generation) else { return false }
@@ -2819,6 +2950,7 @@ class PlayerEngine: NSObject, ObservableObject {
                         hasSetupAudioSession = false
                     } else {
                         await resetAudioSessionForNative()
+                        guard isCurrentLoad(generation) else { return false }
                     }
                     resetAudioEngineForNative()
                 }
@@ -2829,7 +2961,8 @@ class PlayerEngine: NSObject, ObservableObject {
                     // setup only after the system permits it and the user asks.
                     hasSetupAudioSession = false
                     print("⏸️ Native decoder loaded without claiming the output route")
-                } else {
+                } else if let currentAudioFile = self.audioFile {
+                    let loadedFormat = currentAudioFile.processingFormat
                     // Activate the final route before building the graph. In a
                     // CarPlay launch, the inactive session can still report the
                     // phone speaker's format; constructing against that format and
@@ -2845,8 +2978,11 @@ class PlayerEngine: NSObject, ObservableObject {
                     }
 
                     if routeIsActive {
-                        await configureAudioSession(for: audioFile!.processingFormat)
-                        ensureAudioEngineSetup(with: audioFile!.processingFormat)
+                        await configureAudioSession(for: loadedFormat)
+                        // Re-check after await: a rapid skip, stop(), or SFB
+                        // load may have cleared `self.audioFile` meanwhile.
+                        guard isCurrentLoad(generation), let activeAudioFile = self.audioFile else { return false }
+                        ensureAudioEngineSetup(with: activeAudioFile.processingFormat)
                         // Baseline the route fingerprint against the active .playback
                         // route we just configured for, so the initial route shift
                         // from activating the session does not trigger a redundant
@@ -3119,6 +3255,39 @@ class PlayerEngine: NSObject, ObservableObject {
             + tracks.filter { $0.stableId != current.stableId }
         originalQueue = playbackQueue.map { $0.stableId }
         queueDidChange()
+    }
+
+    /// Removes deleted tracks from the live queue and original queue, stopping
+    /// playback if the currently playing track was deleted.
+    func removeDeletedTracksFromQueue(_ deletedStableIds: Set<String>) {
+        guard !deletedStableIds.isEmpty else { return }
+
+        let activeTrackId = currentTrack?.stableId
+        let activeWasDeleted = activeTrackId.map { deletedStableIds.contains($0) } ?? false
+
+        if activeWasDeleted {
+            stop()
+            currentTrack = nil
+        }
+
+        let oldQueueCount = playbackQueue.count
+        let oldOriginalCount = originalQueue.count
+        playbackQueue.removeAll { deletedStableIds.contains($0.stableId) }
+        originalQueue.removeAll { deletedStableIds.contains($0) }
+
+        if playbackQueue.isEmpty {
+            currentIndex = 0
+        } else if let activeTrackId, !activeWasDeleted,
+                  let newIndex = playbackQueue.firstIndex(where: { $0.stableId == activeTrackId }) {
+            currentIndex = newIndex
+        } else if currentIndex >= playbackQueue.count {
+            currentIndex = max(0, playbackQueue.count - 1)
+        }
+
+        if playbackQueue.count != oldQueueCount || originalQueue.count != oldOriginalCount || activeWasDeleted {
+            queueDidChange()
+            savePlayerState()
+        }
     }
 
     func queueDidChange() {
@@ -3503,11 +3672,16 @@ class PlayerEngine: NSObject, ObservableObject {
 
         if playbackState == .paused {
             print("▶️ Resuming from pause at position: \(playbackTime)s")
+            cancelNativeTransportFade()
 
             // When resuming from pause, we need to re-schedule audio from the correct position
-            // instead of just continuing the engine, because the timing may have drifted
+            // instead of just continuing the engine, because the timing may have drifted.
+            // Reset DSP filter/delay-line state before rescheduling so pre-pause
+            // samples don't flush out as a click/pop (#153).
             cancelPendingCompletions()
             playerNode.stop()
+            resetNativeTimePitch()
+            eqManager.resetNativeEffects()
 
             // Re-schedule from the stored pause position
             // Note: audioFile is already unwrapped from the guard statement above
@@ -3522,7 +3696,8 @@ class PlayerEngine: NSObject, ObservableObject {
             guard startEngineAndScheduleSegment(
                 from: framePosition,
                 file: audioFile,
-                context: "resume"
+                context: "resume",
+                startMuted: true
             ) else {
                 // `.paused`, not `.stopped`. The decoder is loaded and the
                 // position is preserved, so this is recoverable - and `.ended`
@@ -3553,6 +3728,8 @@ class PlayerEngine: NSObject, ObservableObject {
                 updateWidgetData()
                 return
             }
+            // Smooth 18 ms fade-in from silence to eliminate resume click/pop (#153).
+            rampNativeMixerVolume(from: 0, to: nativeLevellingGain, durationMs: 18)
             isPlaying = true
             playbackState = .playing
             startPlaybackTimer()
@@ -3707,8 +3884,24 @@ class PlayerEngine: NSObject, ObservableObject {
             seekTimeOffset = currentPosition
         }
 
-        // Use AVAudioEngine.pause() instead of playerNode.pause()
-        audioEngine.pause()
+        // Smooth 18 ms fade-out before halting AVAudioEngine so pausing mid-waveform
+        // doesn't produce an audible click/pop (#153).
+        cancelNativeTransportFade()
+        if hasSetupAudioEngine && audioEngine.isRunning {
+            let currentGain = audioEngine.mainMixerNode.outputVolume
+            if currentGain > 0.001 {
+                rampNativeMixerVolume(from: currentGain, to: 0, durationMs: 18) { [weak self] in
+                    guard let self, self.playbackState == .paused, !self.isPlaying, self.hasSetupAudioEngine else { return }
+                    self.audioEngine.pause()
+                    self.audioEngine.mainMixerNode.outputVolume = self.nativeLevellingGain
+                }
+            } else {
+                audioEngine.pause()
+                audioEngine.mainMixerNode.outputVolume = nativeLevellingGain
+            }
+        } else if hasSetupAudioEngine {
+            audioEngine.pause()
+        }
 
         // Update state
         isPlaying = false
@@ -3743,6 +3936,7 @@ class PlayerEngine: NSObject, ObservableObject {
     }
 
     func stop() {
+        cancelNativeTransportFade()
         transportWantsPlayback = false
         wasPlayingBeforeInterruption = false
         playWasDeferredByInterruption = false
@@ -4203,7 +4397,31 @@ class PlayerEngine: NSObject, ObservableObject {
         if usingSFBEngine {
             sfbAudioManager.setPlaybackRate(Float(playbackSpeed.speed))
         } else {
-            applyNativeTimePitchRate()
+            // If speed changed away from 1.0x while timePitchNode wasn't wired
+            // into the native graph, rebuild the graph to insert it cleanly.
+            if !PlaybackSpeed.isNormal(playbackSpeed.speed),
+               !nativeTimePitchInGraph,
+               hasSetupAudioEngine,
+               let file = audioFile,
+               PlaybackSpeed.timePitchSupports(file.processingFormat) {
+                let resumeTime = currentTimeForCurrentNativeFile()
+                let wasPlaying = isPlaying
+                cancelPendingCompletions()
+                clearPreloadedNext()
+                playerNode.stop()
+                reconfigureAudioEngineForNewFormat(file.processingFormat)
+                if wasPlaying {
+                    seekTimeOffset = resumeTime
+                    playbackTime = resumeTime
+                    nodeTimelineStartSampleTime = 0
+                    let frame = AVAudioFramePosition(resumeTime * file.processingFormat.sampleRate)
+                    if startEngineAndScheduleSegment(from: frame, file: file, context: "speed-change") {
+                        _ = startPlayerNode()
+                    }
+                }
+            } else {
+                applyNativeTimePitchRate()
+            }
         }
         publishEffectivePlaybackSpeed()
         // A boundary watcher already asleep computed its wait at the old
@@ -4221,8 +4439,11 @@ class PlayerEngine: NSObject, ObservableObject {
         if usingSFBEngine {
             available = sfbAudioManager.canChangePlaybackRate
         } else {
-            // Before the first native graph nothing has refused the unit yet.
-            available = !hasSetupAudioEngine || nativeTimePitchInGraph
+            // At 1.0x speed we skip wiring timePitchNode for Hi-Res stability,
+            // so report available whenever the current format supports it.
+            available = !hasSetupAudioEngine
+                || nativeTimePitchInGraph
+                || PlaybackSpeed.timePitchSupports(audioFile?.processingFormat)
         }
         if playbackSpeed.isAvailable != available {
             playbackSpeed.isAvailable = available
@@ -4236,11 +4457,16 @@ class PlayerEngine: NSObject, ObservableObject {
         }
     }
 
-    /// Wires player -> time pitch -> EQ (-> reverb) -> mixer on the native
-    /// graph. A format the unit cannot take, or a connection it refuses,
-    /// leaves it out - player -> EQ -> mixer, exactly the graph from before it
-    /// existed - and that track plays at normal speed.
-    private func connectNativeProcessingChain(format: AVAudioFormat?) {
+    /// Wires player -> (optional time pitch) -> EQ (-> optional reverb) -> mixer
+    /// on the native graph. At 1.0x speed, AVAudioUnitTimePitch is omitted so
+    /// 96 kHz / 192 kHz Hi-Res FLAC/ALAC files play reliably without
+    /// AUNewTimePitch initialization errors (#145).
+    private func connectNativeProcessingChain(
+        format: AVAudioFormat?,
+        includeTimePitch: Bool = true,
+        includeReverb: Bool = true,
+        bypassEQ: Bool = false
+    ) {
         let engine = audioEngine
         let player = playerNode
         let pitch = timePitchNode
@@ -4252,30 +4478,62 @@ class PlayerEngine: NSObject, ObservableObject {
         engine.disconnectNodeInput(pitch)
         engine.disconnectNodeOutput(pitch)
 
+        if bypassEQ {
+            nativeTimePitchInGraph = false
+            engine.disconnectNodeInput(engine.mainMixerNode)
+            try? ObjCExceptionCatcher.tryCatch {
+                engine.connect(player, to: engine.mainMixerNode, format: format)
+            }
+            if !usingSFBEngine {
+                publishEffectivePlaybackSpeed()
+            }
+            return
+        }
+
+        // Normalize 1ch/2ch standard Float32 format so non-standard channel
+        // layouts on FLAC/ALAC files don't trip AudioUnit format checks.
+        let connectionFormat: AVAudioFormat?
+        if let format,
+           format.commonFormat == .pcmFormatFloat32,
+           !format.isInterleaved,
+           (format.channelCount == 1 || format.channelCount == 2),
+           format.channelLayout != nil {
+            connectionFormat = AVAudioFormat(
+                standardFormatWithSampleRate: format.sampleRate,
+                channels: format.channelCount
+            ) ?? format
+        } else {
+            connectionFormat = format
+        }
+
         var head: AVAudioNode = player
         nativeTimePitchInGraph = false
-        if PlaybackSpeed.timePitchSupports(format) {
+        let needsTimePitch = includeTimePitch && !PlaybackSpeed.isNormal(playbackSpeed.speed)
+        if needsTimePitch && PlaybackSpeed.timePitchSupports(connectionFormat) {
             // A fresh unit is not bypassed; settle it before it carries audio.
             pitch.rate = Float(playbackSpeed.speed)
-            pitch.bypass = PlaybackSpeed.isNormal(playbackSpeed.speed)
+            pitch.bypass = false
             do {
                 try ObjCExceptionCatcher.tryCatch {
-                    engine.connect(player, to: pitch, format: format)
+                    engine.connect(player, to: pitch, format: connectionFormat)
                 }
                 head = pitch
                 nativeTimePitchInGraph = true
             } catch {
-                print("⚠️ Time pitch refused \(format?.description ?? "auto") - this track plays at normal speed: \(error.localizedDescription)")
+                print("⚠️ Time pitch refused \(connectionFormat?.description ?? "auto") - this track plays at normal speed: \(error.localizedDescription)")
                 try? ObjCExceptionCatcher.tryCatch {
                     engine.disconnectNodeInput(pitch)
                     engine.disconnectNodeOutput(player)
                 }
             }
-        } else {
-            print("ℹ️ Time pitch skipped for \(format?.description ?? "auto") - this track plays at normal speed")
         }
 
-        eqManager.insertEQIntoAudioGraph(between: head, and: engine.mainMixerNode, format: format)
+        eqManager.insertEQIntoAudioGraph(
+            between: head,
+            and: engine.mainMixerNode,
+            format: connectionFormat,
+            includeReverb: includeReverb
+        )
         applyNativeTimePitchRate()
         if !usingSFBEngine {
             publishEffectivePlaybackSpeed()
@@ -4347,21 +4605,28 @@ class PlayerEngine: NSObject, ObservableObject {
             )
             let isFinalChunk = chunkStart + AVAudioFramePosition(framesInChunk) >= file.length
 
-            playerNode.scheduleSegment(
-                file,
-                startingFrame: chunkStart,
-                frameCount: framesInChunk,
-                at: nil,
-                completionCallbackType: .dataPlayedBack
-            ) { [weak self] _ in
-                guard isFinalChunk, let self else { return }
-                Task { @MainActor [weak self] in
-                    await self?.handleScheduledSegmentFinished(
-                        generation: scheduledGeneration,
-                        trackStableId: scheduledTrackId,
-                        trackIndex: scheduledIndex
-                    )
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    self.playerNode.scheduleSegment(
+                        file,
+                        startingFrame: chunkStart,
+                        frameCount: framesInChunk,
+                        at: nil,
+                        completionCallbackType: .dataPlayedBack
+                    ) { [weak self] _ in
+                        guard isFinalChunk, let self else { return }
+                        Task { @MainActor [weak self] in
+                            await self?.handleScheduledSegmentFinished(
+                                generation: scheduledGeneration,
+                                trackStableId: scheduledTrackId,
+                                trackIndex: scheduledIndex
+                            )
+                        }
+                    }
                 }
+            } catch {
+                print("❌ playerNode.scheduleSegment raised NSException: \(error.localizedDescription)")
+                return false
             }
 
             chunkStart += AVAudioFramePosition(framesInChunk)
@@ -5651,6 +5916,9 @@ class PlayerEngine: NSObject, ObservableObject {
         // Reset setup flag to force proper reconnection
         hasSetupAudioEngine = false
         lastSampleRate = 0
+        lastChannelCount = 0
+        lastCommonFormat = .otherFormat
+        lastIsInterleaved = false
 
         print("✅ AVAudioEngine reset complete for native playback")
     }
@@ -6194,7 +6462,8 @@ class PlayerEngine: NSObject, ObservableObject {
         return nil
     }
 
-    private nonisolated func parseFLACPictureBlock(data: Data) -> UIImage? {
+    private nonisolated func parseFLACPictureBlock(data rawData: Data) -> UIImage? {
+        let data = Data(rawData)
         guard data.count >= 32 else { return nil }
 
         var offset = 0

@@ -1130,9 +1130,10 @@ struct PlayerView: View {
 
         guard !queue.isEmpty else { return nil }
 
-        if currentIndex < queue.count - 1 {
+        let nextIndex = currentIndex + 1
+        if queue.indices.contains(nextIndex) {
             // Normal next track
-            return queue[currentIndex + 1]
+            return queue[nextIndex]
         } else {
             // Wraparound to first track
             return queue[0]
@@ -1145,9 +1146,10 @@ struct PlayerView: View {
 
         guard !queue.isEmpty else { return nil }
 
-        if currentIndex > 0 {
+        let prevIndex = currentIndex - 1
+        if queue.indices.contains(prevIndex) {
             // Normal previous track
-            return queue[currentIndex - 1]
+            return queue[prevIndex]
         } else {
             // Wraparound to last track
             return queue[queue.count - 1]
@@ -1840,10 +1842,12 @@ struct InteractiveProgressBar: View {
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
                         isDragging = true
-                        dragProgress = max(0, min(1, value.location.x / geometry.size.width))
+                        let width = max(geometry.size.width, 1)
+                        dragProgress = max(0, min(1, value.location.x / width))
                     }
                     .onEnded { value in
-                        let finalProgress = max(0, min(1, value.location.x / geometry.size.width))
+                        let width = max(geometry.size.width, 1)
+                        let finalProgress = max(0, min(1, value.location.x / width))
                         dragProgress = finalProgress
                         Task { @MainActor in
                             await onSeek(finalProgress)
@@ -2250,7 +2254,12 @@ struct TrackRowView: View, @MainActor Equatable {
             theme.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFile,
             isPresented: $showDeleteConfirmation
         ) {
-            Button(theme.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { deleteFile() }
+            if theme.deleteFromLibraryOnly {
+                Button(Localized.removeFromLibrary) { deleteFile(deleteFromDisk: false) }
+                Button(Localized.deleteFile, role: .destructive) { deleteFile(deleteFromDisk: true) }
+            } else {
+                Button(Localized.delete, role: .destructive) { deleteFile(deleteFromDisk: true) }
+            }
             Button(Localized.cancel, role: .cancel) { }
         } message: {
             Text(
@@ -2550,22 +2559,10 @@ struct TrackRowView: View, @MainActor Equatable {
         }
     }
 
-    private func deleteFile() {
+    private func deleteFile(deleteFromDisk: Bool) {
         Task {
             do {
-                let settings = DeleteSettings.load()
-                if settings.deleteFromLibraryOnly {
-                    DeleteSettings.addExcludedTrack(track.stableId, path: track.path, modificationDate: track.modificationDate)
-                } else {
-                    do {
-                        try FileManager.default.removeItem(at: URL(fileURLWithPath: track.path))
-                    } catch {
-                        print("⚠️ Could not remove file from disk: \(error.localizedDescription)")
-                    }
-                }
-
-                try await DatabaseManager.shared.deleteTrack(byStableId: track.stableId)
-                NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+                try await FileCleanupManager.shared.deleteTracks([track], deleteFilesFromDisk: deleteFromDisk)
             } catch {
                 print("❌ Failed to delete track: \(error)")
             }

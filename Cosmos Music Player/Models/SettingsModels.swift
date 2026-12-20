@@ -499,41 +499,265 @@ struct DeleteSettings: Codable {
         var path: String?
         var modificationDate: Int64?
         var fileIdentity: String?
+        /// Container-independent subpath under the app's Documents directory
+        /// (e.g. `"Album/Song.flac"`), so exclusions survive iOS sandbox
+        /// container UUID rotations on every app update or device restore.
+        var relativeDocumentsPath: String?
     }
 
     private static let excludedTracksKey = "ExcludedTrackStableIds"
     private static let excludedTrackDetailsKey = "ExcludedTrackDetails"
+    private static let previousContainerRootsKey = "CosmosPreviousAppContainerRoots"
 
     static func addExcludedTrack(_ stableId: String, path: String? = nil, modificationDate: Int64? = nil) {
-        let identity = path.flatMap { exclusionFileIdentity(atPath: $0) }
+        let canonicalPath = path.map { DatabaseManager.canonicalPath($0) }
+        let identity = canonicalPath.flatMap { exclusionFileIdentity(atPath: $0) }
+        let relativeDocs = canonicalPath.flatMap { DatabaseManager.applicationContainerDocumentsRelativePath(forPath: $0) }
         cacheLock.withLock {
             var excluded = loadExcludedTracksUnlocked()
             excluded[stableId] = ExcludedTrack(
-                path: path,
+                path: canonicalPath,
                 modificationDate: modificationDate,
-                fileIdentity: identity
+                fileIdentity: identity,
+                relativeDocumentsPath: relativeDocs
             )
             saveExcludedTracksUnlocked(excluded)
         }
     }
 
-    static func isTrackExcluded(_ stableId: String) -> Bool {
-        cacheLock.withLock {
-            loadExcludedTracksUnlocked()[stableId] != nil
+    static func addExcludedTracks(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        let entries: [(String, ExcludedTrack)] = tracks.map { track in
+            let resolvedPath = DatabaseManager.canonicalPath(
+                DatabaseManager.localFileURL(forStoredPath: track.path).path
+            )
+            let identity = exclusionFileIdentity(atPath: resolvedPath)
+            let relativeDocs = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: resolvedPath)
+                ?? DatabaseManager.applicationContainerDocumentsRelativePath(forPath: track.path)
+            return (
+                track.stableId,
+                ExcludedTrack(
+                    path: resolvedPath,
+                    modificationDate: track.modificationDate,
+                    fileIdentity: identity,
+                    relativeDocumentsPath: relativeDocs
+                )
+            )
         }
-    }
-
-    static func removeExcludedTrack(_ stableId: String) {
         cacheLock.withLock {
             var excluded = loadExcludedTracksUnlocked()
-            guard excluded.removeValue(forKey: stableId) != nil else { return }
+            for (stableId, details) in entries {
+                excluded[stableId] = details
+            }
             saveExcludedTracksUnlocked(excluded)
         }
     }
 
-    static func excludedTrackDetails(_ stableId: String) -> ExcludedTrack? {
+    static func isTrackExcluded(_ stableId: String, path: String? = nil) -> Bool {
+        excludedTrackDetails(stableId, path: path) != nil
+    }
+
+    static func removeExcludedTrack(_ stableId: String, path: String? = nil) {
         cacheLock.withLock {
-            loadExcludedTracksUnlocked()[stableId]
+            var excluded = loadExcludedTracksUnlocked()
+            var removed = excluded.removeValue(forKey: stableId) != nil
+
+            if let path {
+                let canonical = DatabaseManager.canonicalPath(path)
+                if let legacyPrivateId = legacyPrivatePrefixedStableId(forCanonicalPath: canonical),
+                   excluded.removeValue(forKey: legacyPrivateId) != nil {
+                    removed = true
+                }
+                if let relPath = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: canonical) {
+                    let matchingKeys = excluded.compactMap { key, details -> String? in
+                        let storedRel = details.relativeDocumentsPath
+                            ?? details.path.flatMap { DatabaseManager.applicationContainerDocumentsRelativePath(forPath: $0) }
+                        return storedRel == relPath ? key : nil
+                    }
+                    for key in matchingKeys where excluded.removeValue(forKey: key) != nil {
+                        removed = true
+                    }
+
+                    let previousRoots = UserDefaults.standard.stringArray(forKey: previousContainerRootsKey) ?? []
+                    for oldRoot in previousRoots {
+                        let oldCandidate = oldRoot.hasSuffix("/") ? "\(oldRoot)\(relPath)" : "\(oldRoot)/\(relPath)"
+                        for candidateId in [
+                            DatabaseManager.sha256Hex(oldCandidate),
+                            DatabaseManager.sha256Hex("/private" + oldCandidate)
+                        ] where excluded.removeValue(forKey: candidateId) != nil {
+                            removed = true
+                        }
+                    }
+                }
+            }
+
+            guard removed else { return }
+            saveExcludedTracksUnlocked(excluded)
+        }
+    }
+
+    static func excludedTrackDetails(_ stableId: String, path: String? = nil) -> ExcludedTrack? {
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            if let direct = excluded[stableId] {
+                return direct
+            }
+
+            guard let path else { return nil }
+            let canonical = DatabaseManager.canonicalPath(path)
+
+            // 1. Legacy 1.2.3-1.2.5 `/private/var` (or `/private/tmp`, `/private/etc`) hash match.
+            if let legacyPrivateId = legacyPrivatePrefixedStableId(forCanonicalPath: canonical),
+               var matched = excluded.removeValue(forKey: legacyPrivateId) {
+                matched.path = canonical
+                if matched.relativeDocumentsPath == nil {
+                    matched.relativeDocumentsPath = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: canonical)
+                }
+                excluded[stableId] = matched
+                saveExcludedTracksUnlocked(excluded)
+                return matched
+            }
+
+            // 2. Container-independent Documents relative-path match (survives app updates).
+            if let relPath = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: canonical) {
+                if let (oldKey, oldValue) = excluded.first(where: { _, details in
+                    let storedRel = details.relativeDocumentsPath
+                        ?? details.path.flatMap { DatabaseManager.applicationContainerDocumentsRelativePath(forPath: $0) }
+                    return storedRel == relPath
+                }) {
+                    var migrated = oldValue
+                    migrated.path = canonical
+                    migrated.relativeDocumentsPath = relPath
+                    excluded.removeValue(forKey: oldKey)
+                    excluded[stableId] = migrated
+                    saveExcludedTracksUnlocked(excluded)
+                    return migrated
+                }
+
+                // 3. Legacy 1.2.3-1.2.5 flat hash match using harvested previous container roots.
+                let previousRoots = UserDefaults.standard.stringArray(forKey: previousContainerRootsKey) ?? []
+                for oldRoot in previousRoots {
+                    let oldCandidate = oldRoot.hasSuffix("/") ? "\(oldRoot)\(relPath)" : "\(oldRoot)/\(relPath)"
+                    let candidateIds = [
+                        DatabaseManager.sha256Hex(oldCandidate),
+                        DatabaseManager.sha256Hex("/private" + oldCandidate)
+                    ]
+                    for candidateId in candidateIds {
+                        if var matched = excluded.removeValue(forKey: candidateId) {
+                            matched.path = canonical
+                            matched.relativeDocumentsPath = relPath
+                            excluded[stableId] = matched
+                            saveExcludedTracksUnlocked(excluded)
+                            return matched
+                        }
+                    }
+                }
+            }
+
+            return nil
+        }
+    }
+
+    /// Records previously observed iOS sandbox `.../Containers/Data/Application/<UUID>/Documents`
+    /// roots so legacy flat exclusion hashes (`ExcludedTrackStableIds` without paths from
+    /// 1.2.3-1.2.5) can still match after an app update rotates the container UUID.
+    static func recordPreviousContainerRoots(_ roots: [String]) {
+        guard !roots.isEmpty else { return }
+        cacheLock.withLock {
+            var existing = UserDefaults.standard.stringArray(forKey: previousContainerRootsKey) ?? []
+            var changed = false
+            for root in roots {
+                let canonical = DatabaseManager.canonicalPath(root)
+                if !existing.contains(canonical) {
+                    existing.append(canonical)
+                    changed = true
+                }
+            }
+            if existing.count > 12 {
+                existing = Array(existing.suffix(12))
+            }
+            if changed {
+                UserDefaults.standard.set(existing, forKey: previousContainerRootsKey)
+            }
+        }
+    }
+
+    /// Migrates exclusion entries across stable-ID remappings and app-container
+    /// UUID relocations synchronously at startup before scanning begins.
+    static func relocateExcludedApplicationTracks(
+        currentDocumentsURL: URL,
+        previousContainerRoots: [String] = [],
+        stableIdRemapping: [String: String] = [:]
+    ) {
+        recordPreviousContainerRoots(previousContainerRoots)
+
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            guard !excluded.isEmpty else { return }
+
+            var updated = false
+
+            // 1. Apply explicit stable-ID remappings (e.g., canonicalization, Inbox move, relocation).
+            for (oldId, newId) in stableIdRemapping where oldId != newId {
+                if let details = excluded.removeValue(forKey: oldId) {
+                    if excluded[newId] == nil {
+                        excluded[newId] = details
+                    }
+                    updated = true
+                }
+            }
+
+            // 2. Relocate any stored app-container paths into the current Documents container.
+            let currentDocsCanonical = DatabaseManager.canonicalPath(currentDocumentsURL.path)
+            let snapshot = Array(excluded)
+            for (oldId, var details) in snapshot {
+                let relPath = details.relativeDocumentsPath
+                    ?? details.path.flatMap { DatabaseManager.applicationContainerDocumentsRelativePath(forPath: $0) }
+                guard let relPath, !relPath.isEmpty else { continue }
+
+                if details.relativeDocumentsPath != relPath {
+                    details.relativeDocumentsPath = relPath
+                    updated = true
+                }
+
+                let relocatedPath = DatabaseManager.canonicalPath(
+                    relPath.split(separator: "/").reduce(URL(fileURLWithPath: currentDocsCanonical)) {
+                        $0.appendingPathComponent(String($1))
+                    }.path
+                )
+                let relocatedId = DatabaseManager.generatePathStableId(forPath: relocatedPath)
+
+                if oldId != relocatedId || details.path != relocatedPath {
+                    details.path = relocatedPath
+                    excluded.removeValue(forKey: oldId)
+                    if excluded[relocatedId] == nil {
+                        excluded[relocatedId] = details
+                    } else {
+                        excluded[relocatedId]?.path = relocatedPath
+                        excluded[relocatedId]?.relativeDocumentsPath = relPath
+                    }
+                    updated = true
+                }
+            }
+
+            if updated {
+                saveExcludedTracksUnlocked(excluded)
+            }
+        }
+    }
+
+    /// Migrates a single exclusion when a file moves (e.g. `Documents/Inbox/` -> `Documents/`).
+    static func migrateExcludedTrackStableId(from oldStableId: String, to newStableId: String, newPath: String) {
+        guard oldStableId != newStableId else { return }
+        let canonical = DatabaseManager.canonicalPath(newPath)
+        let relativeDocs = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: canonical)
+        cacheLock.withLock {
+            var excluded = loadExcludedTracksUnlocked()
+            guard var details = excluded.removeValue(forKey: oldStableId) else { return }
+            details.path = canonical
+            details.relativeDocumentsPath = relativeDocs
+            excluded[newStableId] = details
+            saveExcludedTracksUnlocked(excluded)
         }
     }
 
@@ -541,16 +765,32 @@ struct DeleteSettings: Codable {
     /// details were stored. Without this a legacy exclusion could never be
     /// resolved either way.
     static func adoptExclusionDetails(_ stableId: String, path: String, modificationDate: Int64?) {
-        let identity = exclusionFileIdentity(atPath: path)
+        let canonical = DatabaseManager.canonicalPath(path)
+        let identity = exclusionFileIdentity(atPath: canonical)
+        let relativeDocs = DatabaseManager.applicationContainerDocumentsRelativePath(forPath: canonical)
         cacheLock.withLock {
             var excluded = loadExcludedTracksUnlocked()
             guard excluded[stableId] != nil else { return }
             excluded[stableId] = ExcludedTrack(
-                path: path,
+                path: canonical,
                 modificationDate: modificationDate,
-                fileIdentity: identity
+                fileIdentity: identity,
+                relativeDocumentsPath: relativeDocs
             )
             saveExcludedTracksUnlocked(excluded)
+        }
+    }
+
+    private static func legacyPrivatePrefixedStableId(forCanonicalPath canonicalPath: String) -> String? {
+        for prefix in ["/var", "/tmp", "/etc"] where canonicalPath == prefix || canonicalPath.hasPrefix(prefix + "/") {
+            return DatabaseManager.sha256Hex("/private" + canonicalPath)
+        }
+        return nil
+    }
+
+    static func invalidateExcludedTracksCache() {
+        cacheLock.withLock {
+            cachedExcludedTracks = nil
         }
     }
 

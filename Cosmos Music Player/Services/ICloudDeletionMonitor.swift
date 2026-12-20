@@ -139,6 +139,7 @@ final class ICloudDeletionMonitor: NSObject {
     private var isActivated = false
     private var cancellables = Set<AnyCancellable>()
     private var observers: [NSObjectProtocol] = []
+    private var queryObservers: [NSObjectProtocol] = []
 
     private override init() {
         super.init()
@@ -230,21 +231,35 @@ final class ICloudDeletionMonitor: NSObject {
         })
         newQuery.notificationBatchingInterval = 1
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidFinishGathering(_:)),
-            name: .NSMetadataQueryDidFinishGathering,
-            object: newQuery
-        )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidUpdate(_:)),
-            name: .NSMetadataQueryDidUpdate,
-            object: newQuery
-        )
+        let expectedQueryId = ObjectIdentifier(newQuery)
+        let finishObs = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidFinishGathering,
+            object: newQuery,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleQueryDidFinishGathering(queryId: expectedQueryId)
+            }
+        }
+        let updateObs = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidUpdate,
+            object: newQuery,
+            queue: nil
+        ) { [weak self] notification in
+            let removed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey], under: rootPath)
+            let added = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateAddedItemsKey], under: rootPath)
+            let changed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateChangedItemsKey], under: rootPath)
+            Task { @MainActor in
+                self?.handleQueryDidUpdate(queryId: expectedQueryId, removed: removed, added: added, changed: changed)
+            }
+        }
+        queryObservers = [finishObs, updateObs]
 
         guard newQuery.start() else {
-            NotificationCenter.default.removeObserver(self, name: nil, object: newQuery)
+            for obs in queryObservers {
+                NotificationCenter.default.removeObserver(obs)
+            }
+            queryObservers.removeAll()
             print("🗑️ iCloud deletion monitor: query refused to start")
             return
         }
@@ -258,15 +273,18 @@ final class ICloudDeletionMonitor: NSObject {
     private func stopQuery() {
         guard let query else { return }
         query.stop()
-        NotificationCenter.default.removeObserver(self, name: nil, object: query)
+        for obs in queryObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        queryObservers.removeAll()
         self.query = nil
         queryRootPath = nil
         hasGathered = false
         presentFilesCache = nil
     }
 
-    @objc private func queryDidFinishGathering(_ notification: Notification) {
-        guard let query, (notification.object as? NSMetadataQuery) === query else { return }
+    private func handleQueryDidFinishGathering(queryId: ObjectIdentifier) {
+        guard let query, ObjectIdentifier(query) == queryId else { return }
         hasGathered = true
         presentFilesCache = nil
         noteListing()
@@ -275,18 +293,39 @@ final class ICloudDeletionMonitor: NSObject {
         print("🗑️ iCloud deletion monitor ready - \(query.resultCount) audio file(s) listed, listedThisSession=\(hasListedFilesThisSession)")
         // Deletions made while the app was closed only show up as absences.
         scheduleSweep(after: 1)
+
+        // Also catch newly added iCloud Drive audio files that arrived while
+        // the app was closed during the 24-hour full-scan cooldown (#145).
+        if !LibraryIndexer.shared.isIndexing, let rootPath = queryRootPath {
+            let listedPaths = Array(Self.presentFiles(in: query, under: rootPath).keys)
+            if !listedPaths.isEmpty {
+                Task { @MainActor in
+                    let unindexed = await Task.detached(priority: .utility) { () -> [String] in
+                        let existingPaths = Set(
+                            ((try? DatabaseManager.shared.getAllTracks()) ?? [])
+                                .map { DatabaseManager.canonicalPath($0.path) }
+                        )
+                        return listedPaths.filter { !existingPaths.contains($0) }
+                    }.value
+                    if !unindexed.isEmpty && !LibraryIndexer.shared.isIndexing {
+                        print("☁️ iCloud live watcher detected \(unindexed.count) unindexed file(s) on launch")
+                        LibraryIndexer.shared.indexLiveICloudFiles(atPaths: unindexed)
+                    }
+                }
+            }
+        }
     }
 
-    @objc private func queryDidUpdate(_ notification: Notification) {
-        guard (notification.object as? NSMetadataQuery) === query else { return }
+    private func handleQueryDidUpdate(
+        queryId: ObjectIdentifier,
+        removed: [String],
+        added: [String],
+        changed: [String]
+    ) {
+        guard let query, ObjectIdentifier(query) == queryId else { return }
         presentFilesCache = nil
         // A query that gathered empty and then filled up has listed files too.
         noteListing()
-        // Only the music folder's files: an event elsewhere in the scope says
-        // nothing about this library (and assess() would only drop it).
-        let removed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey], under: queryRootPath)
-        let added = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateAddedItemsKey], under: queryRootPath)
-        let changed = Self.paths(in: notification.userInfo?[NSMetadataQueryUpdateChangedItemsKey], under: queryRootPath)
         addedPaths.formUnion(added)
 
         // A file iCloud just added or updated is alive (e.g. an atomic
@@ -303,6 +342,11 @@ final class ICloudDeletionMonitor: NSObject {
             }
             if !forgottenIds.isEmpty {
                 FileCleanupManager.forgetAbsences(forgottenIds)
+            }
+            // Forward live iCloud additions/changes to LibraryIndexer even when
+            // the 24-hour full scan cooldown skipped `LibraryIndexer.start()` (#145).
+            if !LibraryIndexer.shared.isIndexing {
+                LibraryIndexer.shared.indexLiveICloudFiles(atPaths: Array(alivePaths))
             }
         }
 
@@ -364,7 +408,7 @@ final class ICloudDeletionMonitor: NSObject {
         return present[canonical] != nil
     }
 
-    private static func paths(in value: Any?, under rootPath: String?) -> [String] {
+    private nonisolated static func paths(in value: Any?, under rootPath: String?) -> [String] {
         guard let rootPath, let items = value as? [NSMetadataItem] else { return [] }
         return items.compactMap { canonicalPath(of: $0, under: rootPath) }
     }
@@ -372,7 +416,7 @@ final class ICloudDeletionMonitor: NSObject {
     /// An item's canonical path, or nil when it is not inside `rootPath`.
     /// Canonical: the query and the container lookup do not agree on whether
     /// paths start with /private, and library rows are stored without it.
-    private static func canonicalPath(of item: NSMetadataItem, under rootPath: String) -> String? {
+    private nonisolated static func canonicalPath(of item: NSMetadataItem, under rootPath: String) -> String? {
         let path: String
         if let itemPath = item.value(forAttribute: NSMetadataItemPathKey) as? String {
             path = DatabaseManager.canonicalPath(itemPath)
@@ -446,7 +490,8 @@ final class ICloudDeletionMonitor: NSObject {
     func scheduleSweep(after delay: TimeInterval) {
         sweepTask?.cancel()
         sweepTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            let safeDelay = max(0, delay)
+            try? await Task.sleep(nanoseconds: UInt64(safeDelay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await self?.sweep()
         }

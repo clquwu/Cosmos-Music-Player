@@ -90,9 +90,9 @@ actor LyricsManager {
     private let decoder = JSONDecoder()
 
     private init() {
-        Task {
-            await loadCacheFromDisk()
-        }
+        // Load cached lyrics lazily on demand in `getLyrics(for:)` instead of
+        // synchronously decoding every `.json` file in Documents/lyrics-cache/
+        // on the first Lyrics tap (prevents actor starvation & RAM spikes, #145).
     }
 
     // MARK: - Public API
@@ -584,7 +584,8 @@ actor LyricsManager {
             }
 
             let valueStart = keyRange.upperBound
-            let remaining = String(text[valueStart...])
+            let maxScanEnd = text.index(valueStart, offsetBy: 65_536, limitedBy: text.endIndex) ?? text.endIndex
+            let remaining = String(text[valueStart..<maxScanEnd])
             let nextTagRange = remaining.range(
                 of: #"(?i)(SYNCEDLYRICS|SYNCLYRICS|UNSYNCEDLYRICS|LYRICS|TITLE|ARTIST|ALBUM|TRACKNUMBER|DATE)="#,
                 options: .regularExpression
@@ -1188,6 +1189,8 @@ actor LyricsManager {
         // Deliberately not filtered by `minimumMatchScore`: this list exists
         // precisely for when the automatic choice was wrong, so a record the
         // scorer rejected may be the one the user is looking for.
+        // Deduplicate by candidate.id so SwiftUI List never receives duplicate IDs.
+        var seenIds = Set<String>()
         return collected
             .sorted { lhs, rhs in
                 if abs(lhs.score - rhs.score) > 0.02 {
@@ -1195,8 +1198,10 @@ actor LyricsManager {
                 }
                 return lhs.sourceRank < rhs.sourceRank
             }
-            .prefix(35)
             .map(\.candidate)
+            .filter { seenIds.insert($0.id).inserted }
+            .prefix(35)
+            .map { $0 }
     }
 
     private func candidates(

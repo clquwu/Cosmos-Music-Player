@@ -265,12 +265,13 @@ private enum ScanRootFailureLog {
 
 private enum ExternalFileProcessingResult {
     case inserted
+    case updated
     case alreadyPresent
     case failed
 
     var succeeded: Bool {
         switch self {
-        case .inserted, .alreadyPresent:
+        case .inserted, .updated, .alreadyPresent:
             return true
         case .failed:
             return false
@@ -585,6 +586,10 @@ class LibraryIndexer: NSObject, ObservableObject {
     private static let metadataGatheringDeadlineNanoseconds: UInt64 = 30_000_000_000
     private var indexingGeneration = 0
     private var activeScanMode: ScanMode?
+    private var isManualSync = false
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var liveICloudIndexingTask: Task<Void, Never>?
+    private var pendingLiveICloudPaths: Set<String> = []
     /// The mode of a scan `stop()` abandoned while it was still running.
     /// See `resumeInterruptedScan()`.
     private var interruptedScanMode: ScanMode?
@@ -599,6 +604,22 @@ class LibraryIndexer: NSObject, ObservableObject {
     override init() {
         super.init()
         setupMetadataQuery()
+
+        // When a background iCloud download finishes (e.g. an evicted track
+        // in iCloud Drive or a linked iCloud Drive folder), index it promptly
+        // even if no full library scan is currently running (issue #145).
+        let downloadObserver = NotificationCenter.default.addObserver(
+            forName: CloudDownloadManager.downloadDidCompleteNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let url = notification.userInfo?["url"] as? URL else { return }
+            let path = url.path
+            Task { @MainActor in
+                self?.indexLiveICloudFiles(atPaths: [path])
+            }
+        }
+        notificationObservers.append(downloadObserver)
     }
     
     private func setupMetadataQuery() {
@@ -624,23 +645,149 @@ class LibraryIndexer: NSObject, ObservableObject {
         }
         metadataQuery.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: formatPredicates)
         
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidGatherInitialResults),
-            name: NSNotification.Name.NSMetadataQueryDidFinishGathering,
-            object: metadataQuery
-        )
-        
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidUpdate(_:)),
-            name: NSNotification.Name.NSMetadataQueryDidUpdate,
-            object: metadataQuery
-        )
+        let finishObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSMetadataQueryDidFinishGathering,
+            object: metadataQuery,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.queryDidGatherInitialResults()
+            }
+        }
+        let updateObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.NSMetadataQueryDidUpdate,
+            object: metadataQuery,
+            queue: nil
+        ) { [weak self] notification in
+            let removedURLs: [URL] = ((notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey] as? [NSMetadataItem]) ?? [])
+                .compactMap { $0.value(forAttribute: NSMetadataItemURLKey) as? URL }
+            Task { @MainActor in
+                self?.handleQueryUpdate(removedURLs: removedURLs)
+            }
+        }
+        notificationObservers.append(contentsOf: [finishObserver, updateObserver])
+    }
+
+    /// Incrementally indexes newly added or newly downloaded iCloud Drive /
+    /// linked-folder audio files outside a full scan (e.g., detected by
+    /// `ICloudDeletionMonitor`'s always-on `NSMetadataQuery` or completed by
+    /// `CloudDownloadManager`), solving iCloud auto-sync gaps during the
+    /// default 24-hour full-scan cooldown (issue #145).
+    func indexLiveICloudFiles(atPaths paths: [String]) {
+        guard !paths.isEmpty else { return }
+        for path in paths {
+            pendingLiveICloudPaths.insert(DatabaseManager.canonicalPath(path))
+        }
+        guard liveICloudIndexingTask == nil else { return }
+
+        liveICloudIndexingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.liveICloudIndexingTask = nil }
+
+            while !self.pendingLiveICloudPaths.isEmpty {
+                // If a full scan is active, let the full scan own indexing.
+                if self.isIndexing {
+                    self.pendingLiveICloudPaths.removeAll()
+                    return
+                }
+                let batch = Array(self.pendingLiveICloudPaths)
+                self.pendingLiveICloudPaths.removeAll()
+
+                var indexedAny = false
+                for path in batch {
+                    if self.isIndexing { return }
+                    let url = URL(fileURLWithPath: path)
+                    let ext = url.pathExtension.lowercased()
+                    guard Self.inboxSupportedAudioExtensions.contains(ext) else { continue }
+
+                    let isLinked = LinkedFolderStore.shared.folder(containing: path) != nil
+                    if isLinked {
+                        LinkedFolderStore.shared.ensureAccess(forPath: path)
+                    }
+
+                    let stableId = DatabaseManager.generatePathStableId(forPath: path)
+                    if self.isStillExcluded(stableId: stableId, url: url) {
+                        continue
+                    }
+
+                    // Kick off download if still evicted/cloud-only; once landed,
+                    // CloudDownloadManager posts downloadDidCompleteNotification.
+                    do {
+                        try await CloudDownloadManager.shared.ensureLocal(url, downloadTimeout: 0)
+                    } catch {
+                        continue
+                    }
+
+                    let result = await self.processExternalFileResult(
+                        url,
+                        allowExcludedReimport: false,
+                        notifyImmediately: false
+                    )
+                    switch result {
+                    case .inserted, .updated:
+                        indexedAny = true
+                    case .alreadyPresent, .failed:
+                        break
+                    }
+                }
+
+                if indexedAny {
+                    NotificationCenter.default.post(
+                        name: NSNotification.Name("LibraryNeedsRefresh"),
+                        object: nil
+                    )
+                }
+            }
+        }
+    }
+
+    /// Lightweight check for newly added local audio files in `Documents/`
+    /// (including `Documents/Inbox` and Share Extension payloads). Runs off the
+    /// main actor so both brand-new users and existing users who drop songs into
+    /// "On My iPhone -> Cosmos Music Player" see them immediately without waiting
+    /// for the 24-hour full-scan cooldown, and without touching `lastLibraryScanDate`
+    /// or running destructive reconciliation.
+    func checkForNewLocalDocumentsFiles() {
+        guard !isIndexing else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self, !self.isIndexing else { return }
+
+            await self.copyFilesFromSharedContainer()
+            guard !self.isIndexing else { return }
+
+            await Task.detached(priority: .utility) { [weak self] in
+                self?.migrateExistingInboxAudioFiles()
+            }.value
+
+            guard !self.isIndexing,
+                  let documentsURL = FileManager.default.urls(
+                      for: .documentDirectory,
+                      in: .userDomainMask
+                  ).first,
+                  let enumeration = try? await self.findMusicFiles(in: documentsURL),
+                  !enumeration.files.isEmpty else {
+                return
+            }
+
+            let filePaths = enumeration.files.map { DatabaseManager.canonicalPath($0.path) }
+            let newPaths: [String] = await Task.detached(priority: .utility) { () -> [String] in
+                let existingPaths = Set(
+                    ((try? DatabaseManager.shared.getAllTracks()) ?? [])
+                        .map { DatabaseManager.canonicalPath($0.path) }
+                )
+                return filePaths.filter { !existingPaths.contains($0) }
+            }.value
+
+            guard !self.isIndexing, !newPaths.isEmpty else { return }
+            print("📂 Detected \(newPaths.count) newly added local file(s) in Documents - indexing incrementally")
+            self.indexLiveICloudFiles(atPaths: newPaths)
+        }
     }
     
-    func start() {
+    func start(isManualSync: Bool = false) {
         guard !isIndexing else { return }
+        self.isManualSync = isManualSync
 
         // Attempt recovery from offline mode when manually syncing
         CloudDownloadManager.shared.attemptRecovery()
@@ -665,13 +812,12 @@ class LibraryIndexer: NSObject, ObservableObject {
         scanWasInterrupted = false
         scanCollectedFiles.removeAll()
 
-        // Copy any new files from share extension first
-        Task {
-            await copyFilesFromSharedContainer()
-        }
-        
         activeScanTask = Task { [weak self] in
             guard let self else { return }
+            // Process Share Extension payloads before scanning so shared files
+            // are indexed cleanly in this generation without racing.
+            await self.copyFilesFromSharedContainer()
+            guard self.isActiveScan(generation) else { return }
             await self.purgeUnplayableOpusInM4AIfNeeded()
             guard self.isActiveScan(generation) else { return }
             // Resolve the container off the main actor, then start the query
@@ -745,8 +891,9 @@ class LibraryIndexer: NSObject, ObservableObject {
         stateManager.getMusicFolderURL()
     }
     
-    func startOfflineMode() {
+    func startOfflineMode(isManualSync: Bool = false) {
         guard !isIndexing else { return }
+        self.isManualSync = isManualSync
 
         activeScanTask?.cancel()
         resetMetadataGatheringDeadline()
@@ -1154,6 +1301,9 @@ class LibraryIndexer: NSObject, ObservableObject {
             settings.save()
         }
 
+        let didFindNewTracks = (tracksFound + tracksFoundPending) > 0
+        let wasManualSync = isManualSync
+        isManualSync = false
         activeScanTask?.cancel()
         activeScanTask = nil
         activeScanMode = nil
@@ -1168,6 +1318,14 @@ class LibraryIndexer: NSObject, ObservableObject {
         lastCompletedScanHadPendingDownloads = scanHadPendingDownloads
         lastCompletedScanIncompleteRoots = incompleteRoots
         completedScanGeneration = generation
+        // Notify AlbumsScreen / ArtistsScreen / LibraryView / HomeView so newly
+        // indexed albums or cleaned orphans appear immediately (issue #144).
+        if didFindNewTracks || wasManualSync {
+            NotificationCenter.default.post(
+                name: NSNotification.Name("LibraryNeedsRefresh"),
+                object: nil
+            )
+        }
         print(message)
     }
 
@@ -1222,7 +1380,7 @@ class LibraryIndexer: NSObject, ObservableObject {
     /// insufficient: cloud paths disappear while providers are offline, and a
     /// tag edit changes the date without changing the user's exclusion intent.
     nonisolated private func isStillExcluded(stableId: String, url: URL) -> Bool {
-        guard let details = DeleteSettings.excludedTrackDetails(stableId) else { return false }
+        guard let details = DeleteSettings.excludedTrackDetails(stableId, path: url.path) else { return false }
 
         let currentModification = Self.modificationTimestamp(
             (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -1256,7 +1414,7 @@ class LibraryIndexer: NSObject, ObservableObject {
 
             if bothDurable && modificationMoved {
                 print("🔁 Excluded file was replaced, indexing again: \(url.lastPathComponent)")
-                DeleteSettings.removeExcludedTrack(stableId)
+                DeleteSettings.removeExcludedTrack(stableId, path: url.path)
                 return false
             }
 
@@ -1613,6 +1771,11 @@ class LibraryIndexer: NSObject, ObservableObject {
             }
 
             let newStableId = DatabaseManager.generatePathStableId(forPath: movedURL.path)
+            DeleteSettings.migrateExcludedTrackStableId(
+                from: oldStableId,
+                to: newStableId,
+                newPath: movedURL.path
+            )
             try? databaseManager.migrateTrackStableIdAndPath(
                 oldStableId: oldStableId,
                 newStableId: newStableId,
@@ -1656,8 +1819,8 @@ class LibraryIndexer: NSObject, ObservableObject {
 
             if let existingTrack, !needsMetadataRefresh(existingTrack, fingerprint: fingerprint) {
                 print("⏭️ Track metadata is current: \(fileURL.lastPathComponent)")
-                if allowExcludedReimport && DeleteSettings.isTrackExcluded(stableId) {
-                    DeleteSettings.removeExcludedTrack(stableId)
+                if allowExcludedReimport && DeleteSettings.isTrackExcluded(stableId, path: fileURL.path) {
+                    DeleteSettings.removeExcludedTrack(stableId, path: fileURL.path)
                     print("✅ Cleared exclusion for already-present track: \(fileURL.lastPathComponent)")
                 }
                 if allowExcludedReimport && notifyImmediately {
@@ -1671,8 +1834,9 @@ class LibraryIndexer: NSObject, ObservableObject {
                 print("🔄 File changed; reparsing external metadata: \(fileURL.lastPathComponent)")
             }
 
-            // Check if track was excluded (removed from library only)
-            let isExcluded = DeleteSettings.isTrackExcluded(stableId)
+            // Check if track was excluded (removed from library only), using
+            // container-independent & legacy /private/var matching.
+            let isExcluded = isStillExcluded(stableId: stableId, url: fileURL)
             if isExcluded && !allowExcludedReimport {
                 print("⏭️ Track excluded from library: \(fileURL.lastPathComponent)")
                 return .alreadyPresent
@@ -1681,8 +1845,19 @@ class LibraryIndexer: NSObject, ObservableObject {
                 print("🔁 Re-importing excluded track by user request: \(fileURL.lastPathComponent)")
             }
 
+            let tagRefreshOnly = existingTrack.map { isTagRefreshOnly($0, fingerprint: fingerprint) } ?? false
+
             print("🎶 Parsing external audio file: \(fileURL.lastPathComponent)")
-            let parsedFile = try await parseAudioFile(at: fileURL, stableId: stableId)
+            let parsedFile: ParsedAudioFile
+            do {
+                parsedFile = try await parseAudioFile(at: fileURL, stableId: stableId)
+            } catch {
+                if tagRefreshOnly {
+                    abandonTagRefresh(stableId: stableId, fileURL: fileURL, error: error)
+                    return .alreadyPresent
+                }
+                throw error
+            }
             print("✅ External audio file parsed successfully: \(parsedFile.track.title)")
             try await saveParsedFile(
                 parsedFile,
@@ -1693,11 +1868,11 @@ class LibraryIndexer: NSObject, ObservableObject {
 
             // Remove only this track from exclusion after successful explicit re-import.
             if isExcluded && allowExcludedReimport {
-                DeleteSettings.removeExcludedTrack(stableId)
+                DeleteSettings.removeExcludedTrack(stableId, path: fileURL.path)
                 print("✅ Cleared exclusion for re-imported track: \(fileURL.lastPathComponent)")
             }
 
-            return existingTrack == nil ? .inserted : .alreadyPresent
+            return existingTrack == nil ? .inserted : .updated
 
         } catch LibraryIndexerError.parseTimeout {
             print("⏰ Timeout parsing external audio file: \(fileURL.lastPathComponent)")
@@ -1733,13 +1908,9 @@ class LibraryIndexer: NSObject, ObservableObject {
         }
     }
 
-    @objc private func queryDidUpdate(_ notification: Notification) {
-        // Read synchronously: the items are only described by this
-        // notification, and processQueryResults coalesces updates.
-        if let removedItems = notification.userInfo?[NSMetadataQueryUpdateRemovedItemsKey] as? [NSMetadataItem] {
-            pendingRemovedQueryURLs.append(contentsOf: removedItems.compactMap {
-                $0.value(forAttribute: NSMetadataItemURLKey) as? URL
-            })
+    private func handleQueryUpdate(removedURLs: [URL]) {
+        if !removedURLs.isEmpty {
+            pendingRemovedQueryURLs.append(contentsOf: removedURLs)
         }
         Task {
             await processQueryResults(completionGeneration: nil)
@@ -1872,7 +2043,7 @@ class LibraryIndexer: NSObject, ObservableObject {
         guard isActiveScan(generation, mode: .metadataQuery),
               metadataGatheringTimedOutGeneration != generation else { return }
 
-        await FileCleanupManager.shared.reconcileMissingFiles(in: scannedRoots)
+        await FileCleanupManager.shared.reconcileMissingFiles(in: scannedRoots, isManualSync: isManualSync)
         guard isActiveScan(generation, mode: .metadataQuery),
               metadataGatheringTimedOutGeneration != generation else { return }
         await refreshFolderArtwork()
@@ -2164,7 +2335,7 @@ class LibraryIndexer: NSObject, ObservableObject {
         guard totalFiles > 0 else {
             // An empty, successfully enumerated root is meaningful: all of
             // its former tracks may have been deleted.
-            await FileCleanupManager.shared.reconcileMissingFiles(in: successfullyScannedRoots)
+            await FileCleanupManager.shared.reconcileMissingFiles(in: successfullyScannedRoots, isManualSync: isManualSync)
             guard isActiveScan(generation, mode: .metadataQuery) else { return }
             await refreshFolderArtwork()
             postPendingLibraryRefresh()
@@ -2238,7 +2409,7 @@ class LibraryIndexer: NSObject, ObservableObject {
             queuedFiles = []
         }
 
-        await FileCleanupManager.shared.reconcileMissingFiles(in: successfullyScannedRoots)
+        await FileCleanupManager.shared.reconcileMissingFiles(in: successfullyScannedRoots, isManualSync: isManualSync)
         guard isActiveScan(generation, mode: .metadataQuery) else { return }
         await refreshFolderArtwork()
         postPendingLibraryRefresh()
@@ -2387,19 +2558,22 @@ class LibraryIndexer: NSObject, ObservableObject {
             print("🎵 Found \(trackStableIds.count) tracks in folder: \(folderName)")
 
             // Check if a folder playlist already exists for this path
-            if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: folderPath) {
+            if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: folderPath),
+               let existingPlaylistId = existingPlaylist.id {
                 print("🔄 Syncing existing folder playlist: \(existingPlaylist.title)")
 
                 // Sync the existing playlist with current folder contents
-                try databaseManager.syncPlaylistWithFolder(playlistId: existingPlaylist.id!, trackStableIds: trackStableIds)
+                try databaseManager.syncPlaylistWithFolder(playlistId: existingPlaylistId, trackStableIds: trackStableIds)
                 print("✅ Synced playlist '\(existingPlaylist.title)' with folder contents")
             } else {
                 // Create new folder playlist
                 print("➕ Creating new folder playlist: \(folderName)")
 
                 let playlist = try databaseManager.createFolderPlaylist(title: folderName, folderPath: folderPath)
-                try databaseManager.syncPlaylistWithFolder(playlistId: playlist.id!, trackStableIds: trackStableIds)
-                print("✅ Created folder playlist '\(playlist.title)' with \(trackStableIds.count) tracks")
+                if let playlistId = playlist.id {
+                    try databaseManager.syncPlaylistWithFolder(playlistId: playlistId, trackStableIds: trackStableIds)
+                    print("✅ Created folder playlist '\(playlist.title)' with \(trackStableIds.count) tracks")
+                }
             }
 
         } catch {
@@ -2447,7 +2621,7 @@ class LibraryIndexer: NSObject, ObservableObject {
             } else {
                 print("🛡️ Skipping deletion reconciliation for partially enumerated Documents")
             }
-            await FileCleanupManager.shared.reconcileMissingFiles(in: reconciledRoots)
+            await FileCleanupManager.shared.reconcileMissingFiles(in: reconciledRoots, isManualSync: isManualSync)
             guard isActiveScan(generation, mode: .offline) else { return }
             await refreshFolderArtwork()
             postPendingLibraryRefresh()
@@ -2470,11 +2644,11 @@ class LibraryIndexer: NSObject, ObservableObject {
                 var unreadableCount = 0
                 var traversalErrorCount = 0
 
-                let resourceKeys: [URLResourceKey] = [.isRegularFileKey, .nameKey]
+                let resourceKeys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .nameKey]
                 let directoryEnumerator = FileManager.default.enumerator(
                     at: directory,
                     includingPropertiesForKeys: resourceKeys,
-                    options: [.skipsHiddenFiles],
+                    options: [],
                     errorHandler: { failedURL, error in
                         traversalErrorCount += 1
                         print("⚠️ Could not enumerate \(failedURL.path): \(error)")
@@ -2494,7 +2668,33 @@ class LibraryIndexer: NSObject, ObservableObject {
                     return
                 }
 
+                let supportedExtensions: Set<String> = ["flac", "mp3", "wav", "m4a", "aac", "opus", "ogg", "oga", "dsf", "dff"]
+                var seenCanonicalPaths: Set<String> = []
+
                 for case let fileURL as URL in enumerator {
+                    let name = fileURL.lastPathComponent
+                    if name.hasPrefix(".") {
+                        // Skip hidden directories (e.g. .Trash, .git) completely.
+                        if (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                            enumerator.skipDescendants()
+                            continue
+                        }
+                        // Unwrap evicted iCloud placeholders (`.Song.flac.icloud` -> `Song.flac`)
+                        // so direct/linked-folder scans discover and download them (#145).
+                        guard name.hasSuffix(".icloud"), name.count > 8 else { continue }
+                        let startIdx = name.index(after: name.startIndex)
+                        let endIdx = name.index(name.endIndex, offsetBy: -".icloud".count)
+                        let unwrappedName = String(name[startIdx..<endIdx])
+                        let unwrappedURL = fileURL.deletingLastPathComponent().appendingPathComponent(unwrappedName)
+                        let ext = unwrappedURL.pathExtension.lowercased()
+                        guard supportedExtensions.contains(ext) else { continue }
+                        let canonical = DatabaseManager.canonicalPath(unwrappedURL.path)
+                        if seenCanonicalPaths.insert(canonical).inserted {
+                            musicFiles.append(unwrappedURL)
+                        }
+                        continue
+                    }
+
                     // Read this file's attributes defensively. These used to be
                     // a bare `try` under a `do` that wrapped the whole walk, so
                     // a single file that could not be stat'd - one still being
@@ -2512,9 +2712,11 @@ class LibraryIndexer: NSObject, ObservableObject {
                     }
 
                     let pathExtension = fileURL.pathExtension.lowercased()
-                    let supportedExtensions = ["flac", "mp3", "wav", "m4a", "aac", "opus", "ogg", "oga", "dsf", "dff"]
                     if supportedExtensions.contains(pathExtension) {
-                        musicFiles.append(fileURL)
+                        let canonical = DatabaseManager.canonicalPath(fileURL.path)
+                        if seenCanonicalPaths.insert(canonical).inserted {
+                            musicFiles.append(fileURL)
+                        }
                     }
                 }
 
@@ -3217,19 +3419,22 @@ class LibraryIndexer: NSObject, ObservableObject {
                 print("🎵 Found \(trackStableIds.count) tracks in shared folder: \(folderName)")
 
                 // Check if a folder playlist already exists for this path
-                if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: canonicalFolderPath) {
+                if let existingPlaylist = try databaseManager.getFolderPlaylist(forPath: canonicalFolderPath),
+                   let existingPlaylistId = existingPlaylist.id {
                     print("🔄 Syncing existing shared folder playlist: \(existingPlaylist.title)")
 
                     // Sync the existing playlist with current folder contents
-                    try databaseManager.syncPlaylistWithFolder(playlistId: existingPlaylist.id!, trackStableIds: trackStableIds)
+                    try databaseManager.syncPlaylistWithFolder(playlistId: existingPlaylistId, trackStableIds: trackStableIds)
                     print("✅ Synced shared playlist '\(existingPlaylist.title)' with folder contents")
                 } else {
                     // Create new folder playlist for shared folder
                     print("➕ Creating new shared folder playlist: \(folderName)")
 
                     let playlist = try databaseManager.createFolderPlaylist(title: folderName, folderPath: canonicalFolderPath)
-                    try databaseManager.syncPlaylistWithFolder(playlistId: playlist.id!, trackStableIds: trackStableIds)
-                    print("✅ Created shared folder playlist '\(playlist.title)' with \(trackStableIds.count) tracks")
+                    if let playlistId = playlist.id {
+                        try databaseManager.syncPlaylistWithFolder(playlistId: playlistId, trackStableIds: trackStableIds)
+                        print("✅ Created shared folder playlist '\(playlist.title)' with \(trackStableIds.count) tracks")
+                    }
                 }
 
             } catch {
@@ -3385,9 +3590,11 @@ class LibraryIndexer: NSObject, ObservableObject {
                         print("🔁 Updated stale bookmark key for existing track: \(resolvedURL.lastPathComponent)")
                     }
 
-                    // Check if track was excluded (removed from library only)
+                    // Check if track was excluded (removed from library only).
+                    // Use `isStillExcluded` so a replaced external file can re-import.
                     if !trackAlreadyExists &&
-                        (DeleteSettings.isTrackExcluded(stableId) || DeleteSettings.isTrackExcluded(resolvedStableId)) {
+                        (isStillExcluded(stableId: resolvedStableId, url: resolvedURL)
+                            || (stableId != resolvedStableId && isStillExcluded(stableId: stableId, url: resolvedURL))) {
                         print("⏭️ Track excluded from library: \(resolvedURL.lastPathComponent)")
                         continue
                     }
@@ -4814,6 +5021,12 @@ class AudioMetadataParser {
             print("   Channels: \(channels)")
             print("   Duration: \(durationSeconds) seconds")
 
+            let hasEmbeddedArt: Bool
+            if !metadata.attachedPictures.isEmpty {
+                hasEmbeddedArt = true
+            } else {
+                hasEmbeddedArt = await checkForEmbeddedArtwork(url: url)
+            }
             return AudioMetadata(
                 title: title,
                 artist: artist,
@@ -4830,7 +5043,7 @@ class AudioMetadataParser {
                 replaygainAlbumGain: metadata.replayGainAlbumGain,
                 replaygainTrackPeak: metadata.replayGainTrackPeak,
                 replaygainAlbumPeak: metadata.replayGainAlbumPeak,
-                hasEmbeddedArt: await checkForEmbeddedArtwork(url: url),  // Check for embedded artwork in SFBAudioEngine files
+                hasEmbeddedArt: hasEmbeddedArt,
                 genre: metadata.genre,
                 bpm: metadata.bpm.map(Double.init),
                 // NS_REFINED_FOR_SWIFT; its Swift accessor is not visible here.
@@ -4863,9 +5076,9 @@ class AudioMetadataParser {
 
             if ext == "opus" || ext == "ogg" || ext == "oga" {
                 // OGG/Opus files use Vorbis Comments with base64-encoded METADATA_BLOCK_PICTURE
-                // Search for "METADATA_BLOCK_PICTURE=" tag
-                if let pictureTag = "METADATA_BLOCK_PICTURE=".data(using: .utf8),
-                   data.range(of: pictureTag) != nil {
+                // Vorbis comment keys are case-insensitive.
+                if let text = String(data: data, encoding: .isoLatin1),
+                   text.range(of: "METADATA_BLOCK_PICTURE=", options: .caseInsensitive) != nil {
                     return true
                 }
                 return false
@@ -5561,7 +5774,7 @@ enum AudioFileHeaderReader {
         }
 
         var id3Data: Data?
-        if metadataPointer > 0 && metadataPointer + 10 <= fileSize {
+        if metadataPointer > 0 && fileSize >= 10 && metadataPointer <= fileSize - 10 {
             try handle.seek(toOffset: metadataPointer)
             if let id3Header = try handle.read(upToCount: 10),
                id3Header.count == 10,

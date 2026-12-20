@@ -688,54 +688,115 @@ private struct DefaultSidebarPlacement: ViewModifier {
 /// status bar). No-op whenever the bar is already below the top safe area.
 @MainActor
 private enum NavigationBarSafeAreaRepair {
+    private static var isRepairing = false
+    private static var pendingTask: Task<Void, Never>?
+
     static func schedule() {
-        repair()
-        DispatchQueue.main.async { repair() }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(150))
+        // Cancel any overlapping repair pass and always defer out of SwiftUI's
+        // onDismiss / onChange / SheetBridge.didBeginInteractiveDismissal pass
+        // so we never trigger a Swift exclusivity crash (_swift_reportExclusivityConflict,
+        // issue #143 / PR #152 / 1.3.1 top Xcode Organizer crash).
+        pendingTask?.cancel()
+        pendingTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
             repair()
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            repair()
+            pendingTask = nil
         }
     }
 
     static func repair() {
+        guard !isRepairing else { return }
+        guard !AppRouter.shared.isPlayerPresented else { return }
+        isRepairing = true
+        defer { isRepairing = false }
+
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene else { continue }
             for window in windowScene.windows where window.isKeyWindow || !window.isHidden {
                 let topInset = window.safeAreaInsets.top
                 guard topInset > 0, let root = window.rootViewController else { continue }
-                repairHierarchy(root, in: window, expectedTopInset: topInset)
+                // Never mutate layout while a modal/fullScreenCover is presented
+                // or a UIKit transition coordinator is mid-animation.
+                guard root.presentedViewController == nil else { continue }
+                if let coordinator = root.transitionCoordinator {
+                    coordinator.animate(alongsideTransition: nil) { _ in
+                        Task { @MainActor in
+                            Self.schedule()
+                        }
+                    }
+                    continue
+                }
+                var targets: [UINavigationController] = []
+                collectTargets(from: root, in: window, expectedTopInset: topInset, into: &targets)
+                for nav in targets {
+                    repairNavigationController(nav, in: window, expectedTopInset: topInset)
+                }
             }
         }
     }
 
-    private static func repairHierarchy(_ vc: UIViewController, in window: UIWindow, expectedTopInset: CGFloat) {
+    private static func collectTargets(
+        from vc: UIViewController,
+        in window: UIWindow,
+        expectedTopInset: CGFloat,
+        into targets: inout [UINavigationController]
+    ) {
+        guard vc.isViewLoaded,
+              !vc.isBeingPresented,
+              !vc.isBeingDismissed,
+              vc.transitionCoordinator == nil,
+              !vc.view.isHidden,
+              vc.view.alpha > 0 else { return }
+
         if let nav = vc as? UINavigationController,
            !nav.isNavigationBarHidden,
            nav.navigationBar.window === window,
            nav.navigationBar.bounds.height > 0 {
+            let navOriginY = nav.view.convert(nav.view.bounds, to: window).minY
             let barTop = nav.navigationBar.convert(nav.navigationBar.bounds, to: window).minY
-            if barTop < expectedTopInset - 1 {
-                UIView.performWithoutAnimation {
-                    window.rootViewController?.view.setNeedsLayout()
-                    window.rootViewController?.view.layoutIfNeeded()
-                    nav.view.setNeedsLayout()
-                    nav.view.layoutIfNeeded()
-                    nav.navigationBar.setNeedsLayout()
-                    nav.navigationBar.layoutIfNeeded()
-
-                    let updatedTop = nav.navigationBar.convert(nav.navigationBar.bounds, to: window).minY
-                    if updatedTop < expectedTopInset - 1 {
-                        nav.setNavigationBarHidden(true, animated: false)
-                        nav.setNavigationBarHidden(false, animated: false)
-                        nav.view.setNeedsLayout()
-                        nav.view.layoutIfNeeded()
-                    }
-                }
+            if navOriginY <= 1, barTop < expectedTopInset - 1 {
+                targets.append(nav)
             }
         }
 
-        for child in vc.children {
-            repairHierarchy(child, in: window, expectedTopInset: expectedTopInset)
+        let children = vc.children
+        for child in children {
+            collectTargets(from: child, in: window, expectedTopInset: expectedTopInset, into: &targets)
+        }
+    }
+
+    private static func repairNavigationController(
+        _ nav: UINavigationController,
+        in window: UIWindow,
+        expectedTopInset: CGFloat
+    ) {
+        guard nav.isViewLoaded,
+              nav.navigationBar.window === window,
+              !nav.isNavigationBarHidden,
+              nav.transitionCoordinator == nil else { return }
+
+        // Never call `window.rootViewController?.view.layoutIfNeeded()`
+        // synchronously here: forcing root UIHostingController layout re-enters
+        // SwiftUI's SheetBridge/ViewGraph and crashes with SIGABRT.
+        window.rootViewController?.view.setNeedsLayout()
+
+        UIView.performWithoutAnimation {
+            nav.view.setNeedsLayout()
+            nav.view.layoutIfNeeded()
+            nav.navigationBar.setNeedsLayout()
+            nav.navigationBar.layoutIfNeeded()
+
+            let updatedTop = nav.navigationBar.convert(nav.navigationBar.bounds, to: window).minY
+            if updatedTop < expectedTopInset - 1 {
+                nav.setNavigationBarHidden(true, animated: false)
+                nav.setNavigationBarHidden(false, animated: false)
+                nav.view.setNeedsLayout()
+                nav.view.layoutIfNeeded()
+            }
         }
     }
 }

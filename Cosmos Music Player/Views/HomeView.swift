@@ -849,7 +849,15 @@ struct HomeView: View {
 
         let allAlbumIds = Array(Set(playedOrder + addedOrder))
         let albumsById: [Int64: Album] = {
-            let fetched = (try? DatabaseManager.shared.read { db in try Album.fetchAll(db, keys: allAlbumIds) }) ?? []
+            let fetched: [Album] = (try? DatabaseManager.shared.read { db in
+                var results: [Album] = []
+                let chunkSize = 400
+                for start in stride(from: 0, to: allAlbumIds.count, by: chunkSize) {
+                    let chunk = Array(allAlbumIds[start..<min(start + chunkSize, allAlbumIds.count)])
+                    results.append(contentsOf: try Album.fetchAll(db, keys: chunk))
+                }
+                return results
+            }) ?? []
             return Dictionary(fetched.compactMap { album in album.id.map { ($0, album) } }, uniquingKeysWith: { first, _ in first })
         }()
         func shelfAlbums(_ ids: [Int64]) -> [ShelfAlbum] {
@@ -864,7 +872,7 @@ struct HomeView: View {
 
         // Rediscover: albums not played lately, a different handful each day.
         let played = Set(playedOrder)
-        var generator = SeededGenerator(seed: UInt64(Date().timeIntervalSince1970 / 86_400))
+        var generator = SeededGenerator(seed: UInt64(max(0, Date().timeIntervalSince1970) / 86_400))
         rediscover = shelfAlbums(Array(addedOrder.filter { !played.contains($0) }.shuffled(using: &generator).prefix(12)))
 
         // Playlists, most recently played first.
@@ -895,16 +903,11 @@ struct HomeView: View {
             playlistsById: playlistsById
         )
 
-        // Top artists by number of songs.
-        var counts: [Int64: Int] = [:]
-        var artistArtwork: [Int64: Track] = [:]
-        for track in tracks {
-            guard let artistId = track.artistId else { continue }
-            counts[artistId, default: 0] += 1
-            if artistArtwork[artistId] == nil, track.hasArtwork {
-                artistArtwork[artistId] = track
-            }
-        }
+        // Top artists by number of songs (resolving album covers across
+        // album.artist_id, album_artist_link, track.artist_id, and track_artist).
+        let resolvedArtists = try? DatabaseManager.shared.getRepresentativeArtworkTracksByArtist(from: tracks)
+        let counts = resolvedArtists?.trackCountByArtist ?? [:]
+        let artistArtwork = resolvedArtists?.artworkTrackByArtist ?? [:]
         let names = (try? DatabaseManager.shared.getAllArtistNamesById()) ?? [:]
         albumArtists = names
         topArtists = counts.sorted { $0.value > $1.value }.prefix(12).compactMap { entry in

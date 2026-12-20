@@ -1012,28 +1012,14 @@ private struct SyncedLyricsScroller: View {
     /// made this the heaviest screen in the app.
     private static let frameInterval: TimeInterval = 1.0 / 20
 
-    /// Publishes row changes the frame they happen. Unmounted while paused or
-    /// backgrounded so SwiftUI never spins a TimelineView with the screen off.
-    @ViewBuilder
-    private var activeRowTracker: some View {
-        if isClockAnimated {
-            TimelineView(.animation(minimumInterval: Self.frameInterval)) { _ in
-                let index = LyricRowBuilder.activeIndex(in: rows, at: clock.time())
-                Color.clear
-                    .onChange(of: index, initial: true) { _, newValue in
-                        activeIndex = newValue
-                    }
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        } else {
-            let index = LyricRowBuilder.activeIndex(in: rows, at: clock.time())
-            Color.clear
-                .onChange(of: index, initial: true) { _, newValue in
-                    activeIndex = newValue
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+    /// Updates `activeIndex` off the view body via a structured `@MainActor`
+    /// task instead of mutating `@State` inside a `TimelineView` body pass
+    /// (which triggered SwiftUI AttributeGraph feedback crashes on tap during
+    /// playback, issue #145).
+    private func syncActiveIndex() {
+        let next = LyricRowBuilder.activeIndex(in: rows, at: clock.time())
+        if activeIndex != next {
+            activeIndex = next
         }
     }
 
@@ -1046,7 +1032,7 @@ private struct SyncedLyricsScroller: View {
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottom) {
                     ScrollView(.vertical) {
-                        VStack(spacing: 0) {
+                        LazyVStack(spacing: 0) {
                             Color.clear.frame(height: inset)
 
                             ForEach(rows) { row in
@@ -1091,13 +1077,25 @@ private struct SyncedLyricsScroller: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .background(activeRowTracker)
+                .task(id: "\(isClockAnimated)-\(rows.count)") {
+                    syncActiveIndex()
+                    guard isClockAnimated else { return }
+                    let interval = UInt64((Self.frameInterval * 1_000_000_000).rounded())
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: interval)
+                        guard !Task.isCancelled else { break }
+                        syncActiveIndex()
+                    }
+                }
                 .onChange(of: activeIndex) { oldValue, newValue in
                     guard !isBrowsing, !isTouching else { return }
                     // The first placement is a jump, not a glide down from the top.
                     scroll(toRowAt: newValue, proxy: proxy, animated: oldValue != nil)
                 }
                 .onChange(of: currentTime) { _, _ in
+                    if !isClockAnimated {
+                        syncActiveIndex()
+                    }
                     // The playback tick doubles as the resume clock: no timer to
                     // cancel, and it only runs while there is something to
                     // follow along with.
@@ -1107,8 +1105,13 @@ private struct SyncedLyricsScroller: View {
                 }
                 .onChange(of: lines, initial: true) { _, newLines in
                     rows = LyricRowBuilder.rows(for: newLines)
+                    syncActiveIndex()
                 }
-                .onAppear {
+                .task {
+                    // Yield one layout pass so ScrollViewReader isn't mutated
+                    // mid-panel insertion animation.
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
                     scroll(toRowAt: activeIndex, proxy: proxy, animated: false)
                 }
             }
@@ -1150,7 +1153,7 @@ private struct SyncedLyricsScroller: View {
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .shadow(color: isActive ? accent.opacity(0.45) : .clear, radius: 12)
+                    .shadow(color: isActive ? accent.opacity(0.45) : .clear, radius: isActive ? 12 : 0)
             case .gap:
                 // The dots of an instrumental break still fill in time, but
                 // slowly - a few redraws a second, only while active in foreground.
@@ -1847,7 +1850,7 @@ private struct LyricsVersionPicker: View {
     }
 
     private func durationText(_ duration: TimeInterval) -> String {
-        guard duration > 0 else { return "--:--" }
+        guard duration.isFinite, duration > 0, duration < 86_400 * 10 else { return "--:--" }
         let total = Int(duration.rounded())
         return String(format: "%d:%02d", total / 60, total % 60)
     }

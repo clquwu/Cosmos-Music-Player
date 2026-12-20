@@ -397,7 +397,11 @@ struct LibraryView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .cosmosSettingsDidChange)) { _ in
+            let previousMode = settings.artistListMode
             settings = DeleteSettings.load()
+            if settings.artistListMode != previousMode {
+                loadLibrary()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("FavoritesChanged"))) { _ in
             likedCount = (try? appCoordinator.getFavorites().count) ?? 0
@@ -914,8 +918,6 @@ struct LibraryView: View {
         var newest: [Int64: Int64] = [:]
         var trackYears: [Int64: Int] = [:]
         var artwork: [Int64: Track] = [:]
-        var artistArtwork: [Int64: Track] = [:]
-        var artistCounts: [Int64: Int] = [:]
         for track in tracks {
             if let albumId = track.albumId {
                 newest[albumId] = max(newest[albumId] ?? 0, track.id ?? 0)
@@ -926,18 +928,15 @@ struct LibraryView: View {
                     artwork[albumId] = track
                 }
             }
-            if let artistId = track.artistId {
-                artistCounts[artistId, default: 0] += 1
-                if artistArtwork[artistId] == nil, track.hasArtwork {
-                    artistArtwork[artistId] = track
-                }
-            }
         }
+        let resolvedArtists = (try? database.getRepresentativeArtworkTracksByArtist(from: tracks))
+        let artistArtwork = resolvedArtists?.artworkTrackByArtist ?? [:]
+        let artistCounts = resolvedArtists?.trackCountByArtist ?? [:]
 
         let names = (try? database.getAllArtistNamesById()) ?? [:]
 
         var albums = ((try? appCoordinator.getAllAlbums()) ?? []).compactMap { album -> AlbumEntry? in
-            guard let id = album.id else { return nil }
+            guard let id = album.id, newest[id] != nil else { return nil }
             return AlbumEntry(
                 album: album,
                 artworkTrack: artwork[id],
@@ -1478,21 +1477,23 @@ struct TrackListView: View {
         exitBulkMode()
     }
 
-    private func bulkDelete() {
-        Task {
-            let deleteSettings = DeleteSettings.load()
-            for trackId in selectedTracks {
-                if let track = tracks.first(where: { $0.stableId == trackId }) {
-                    if deleteSettings.deleteFromLibraryOnly {
-                        DeleteSettings.addExcludedTrack(track.stableId, path: track.path, modificationDate: track.modificationDate)
-                    } else {
-                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: track.path))
-                    }
-                    try? await DatabaseManager.shared.deleteTrack(byStableId: track.stableId)
-                }
-            }
-            NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+    private func bulkDelete(deleteFromDisk: Bool) {
+        let selectedIds = selectedTracks
+        let tracksToDelete = tracks.filter { selectedIds.contains($0.stableId) }
+        guard !tracksToDelete.isEmpty else {
             exitBulkMode()
+            return
+        }
+        exitBulkMode()
+        Task {
+            do {
+                try await FileCleanupManager.shared.deleteTracks(
+                    tracksToDelete,
+                    deleteFilesFromDisk: deleteFromDisk
+                )
+            } catch {
+                print("❌ Failed to bulk delete tracks: \(error)")
+            }
         }
     }
 
@@ -1634,7 +1635,12 @@ struct TrackListView: View {
             settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFilesConfirmation,
             isPresented: $showBulkDeleteConfirmation
         ) {
-            Button(settings.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { bulkDelete() }
+            if settings.deleteFromLibraryOnly {
+                Button(Localized.removeFromLibrary) { bulkDelete(deleteFromDisk: false) }
+                Button(Localized.deleteFile, role: .destructive) { bulkDelete(deleteFromDisk: true) }
+            } else {
+                Button(Localized.delete, role: .destructive) { bulkDelete(deleteFromDisk: true) }
+            }
             Button(Localized.cancel, role: .cancel) { }
         } message: {
             Text(
@@ -1922,8 +1928,12 @@ struct TrackListContentView: View {
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 guard displayLimit < tracks.count,
                       geometry.containerSize.height > 0,
-                      geometry.contentSize.height > geometry.containerSize.height else {
+                      geometry.contentSize.height > 0 else {
                     return false
+                }
+
+                if geometry.contentSize.height <= geometry.containerSize.height {
+                    return true
                 }
 
                 let visibleBottom = max(0, geometry.contentOffset.y) + geometry.containerSize.height
@@ -2316,13 +2326,18 @@ struct SearchView: View {
             #endif
         }
         .task(id: TrackSearchIndex.identity(for: allTracks)) {
-            var index: [Int64: Track] = [:]
-            for track in allTracks where track.hasArtwork {
-                if let artistId = track.artistId, index[artistId] == nil {
-                    index[artistId] = track
+            if let resolved = try? DatabaseManager.shared.getRepresentativeArtworkTracksByArtist(from: allTracks) {
+                artworkTrackByArtist = resolved.artworkTrackByArtist
+            } else {
+                var index: [Int64: Track] = [:]
+                for track in allTracks {
+                    guard let artistId = track.artistId else { continue }
+                    if index[artistId] == nil || (!(index[artistId]?.hasArtwork ?? false) && track.hasArtwork) {
+                        index[artistId] = track
+                    }
                 }
+                artworkTrackByArtist = index
             }
-            artworkTrackByArtist = index
         }
     }
 
@@ -2913,6 +2928,16 @@ struct ArtistAvatar: View {
                 guard fetchArtistInfo, let artistId = photoLookupArtistId, !Task.isCancelled,
                       let photo = await ArtistPhotoStore.shared.photo(for: name, artistId: artistId) else { return }
                 withAnimation(.easeOut(duration: 0.25)) { artwork = photo }
+            }
+            .reloadsArtwork(for: artworkTrack?.stableId) {
+                guard let artworkTrack else { return }
+                Task {
+                    if fetchArtistInfo, await ArtistPhotoStore.shared.cachedPhoto(for: name) != nil {
+                        return
+                    }
+                    let image = await ArtworkManager.shared.getThumbnail(for: artworkTrack, maxPixelSize: 400)
+                    withAnimation(.easeOut(duration: 0.25)) { artwork = image }
+                }
             }
     }
 }

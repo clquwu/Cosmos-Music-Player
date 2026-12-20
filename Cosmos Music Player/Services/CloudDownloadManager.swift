@@ -47,24 +47,26 @@ class CloudDownloadManager: NSObject, ObservableObject {
     private var lastFailureTime: Date?
     private let maxConsecutiveFailures = 3
     private let failureResetTime: TimeInterval = 300 // 5 minutes
+    private var notificationObservers: [NSObjectProtocol] = []
+
+    static let downloadDidCompleteNotification = NSNotification.Name("CloudDownloadDidComplete")
 
     override init() {
         super.init()
         setupProgressQuery()
 
-        // Listen for authentication status changes
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleAuthStatusChange),
-            name: NSNotification.Name("iCloudAuthStatusChanged"),
-            object: nil
-        )
-    }
-
-    @objc private func handleAuthStatusChange() {
-        Task { @MainActor in
-            await updateQueryForAuthStatus()
+        // Listen for authentication status changes (block-based so non-main
+        // notifications never trip @MainActor ObjC selector assertions)
+        let authObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("iCloudAuthStatusChanged"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.updateQueryForAuthStatus()
+            }
         }
+        notificationObservers.append(authObserver)
     }
 
     @MainActor
@@ -174,20 +176,27 @@ class CloudDownloadManager: NSObject, ObservableObject {
         }
         progressQuery?.predicate = NSCompoundPredicate(orPredicateWithSubpredicates: formatPredicates)
 
-        // Add notification observers for progress updates
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidUpdate),
-            name: .NSMetadataQueryDidUpdate,
-            object: progressQuery
-        )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(queryDidFinishGathering),
-            name: .NSMetadataQueryDidFinishGathering,
-            object: progressQuery
-        )
+        // Add block-based notification observers so off-main delivery never
+        // crashes @MainActor selector thunks.
+        let updateObserver = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidUpdate,
+            object: progressQuery,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleQueryUpdateProcessing()
+            }
+        }
+        let finishObserver = NotificationCenter.default.addObserver(
+            forName: .NSMetadataQueryDidFinishGathering,
+            object: progressQuery,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.scheduleQueryUpdateProcessing()
+            }
+        }
+        notificationObservers.append(contentsOf: [updateObserver, finishObserver])
 
         // Deliberately NOT started here. Started on demand by
         // startProgressQueryIfNeeded() and torn down once idle.
@@ -217,14 +226,6 @@ class CloudDownloadManager: NSObject, ObservableObject {
         }
         fallbackMonitorTask?.cancel()
         fallbackMonitorTask = nil
-    }
-
-    @objc private func queryDidUpdate(_ notification: Notification) {
-        scheduleQueryUpdateProcessing()
-    }
-
-    @objc private func queryDidFinishGathering(_ notification: Notification) {
-        scheduleQueryUpdateProcessing()
     }
 
     private func scheduleQueryUpdateProcessing() {
@@ -380,6 +381,9 @@ class CloudDownloadManager: NSObject, ObservableObject {
         let isUbiquitous: Bool
         let status: URLUbiquitousItemDownloadingStatus?
         let statusError: NSError?
+        /// The actual URL to pass to `startDownloadingUbiquitousItem(at:)`
+        /// (either `url` itself or its `.filename.icloud` placeholder stub).
+        let downloadTargetURL: URL
 
         var isLocallyResident: Bool {
             guard exists, isReadable else { return false }
@@ -388,11 +392,37 @@ class CloudDownloadManager: NSObject, ObservableObject {
         }
     }
 
+    private nonisolated static func placeholderURL(for url: URL) -> URL {
+        url.deletingLastPathComponent()
+            .appendingPathComponent(".\(url.lastPathComponent).icloud")
+    }
+
     private nonisolated static func inspectFileState(_ url: URL) -> FileCloudInspection {
         let fm = FileManager.default
         let exists = fm.fileExists(atPath: url.path)
-        guard exists else {
-            return FileCloudInspection(exists: false, isReadable: false, isUbiquitous: false, status: nil, statusError: nil)
+        if !exists {
+            // An evicted iCloud file exists on disk as `.filename.icloud`
+            // rather than `filename`. Recognize the stub so downloads start
+            // cleanly instead of failing with `.fileNotFound` (issue #145).
+            let stub = placeholderURL(for: url)
+            if fm.fileExists(atPath: stub.path) {
+                return FileCloudInspection(
+                    exists: true,
+                    isReadable: false,
+                    isUbiquitous: true,
+                    status: .notDownloaded,
+                    statusError: nil,
+                    downloadTargetURL: stub
+                )
+            }
+            return FileCloudInspection(
+                exists: false,
+                isReadable: false,
+                isUbiquitous: false,
+                status: nil,
+                statusError: nil,
+                downloadTargetURL: url
+            )
         }
         let isReadable = fm.isReadableFile(atPath: url.path)
         do {
@@ -406,7 +436,8 @@ class CloudDownloadManager: NSObject, ObservableObject {
                 isReadable: isReadable,
                 isUbiquitous: isUbiquitous,
                 status: values.ubiquitousItemDownloadingStatus,
-                statusError: nil
+                statusError: nil,
+                downloadTargetURL: url
             )
         } catch {
             return FileCloudInspection(
@@ -414,7 +445,8 @@ class CloudDownloadManager: NSObject, ObservableObject {
                 isReadable: isReadable,
                 isUbiquitous: url.path.contains("/Mobile Documents/"),
                 status: nil,
-                statusError: error as NSError
+                statusError: error as NSError,
+                downloadTargetURL: url
             )
         }
     }
@@ -432,6 +464,14 @@ class CloudDownloadManager: NSObject, ObservableObject {
 
         drainPendingDownloadQueue()
         stopProgressQueryIfIdle()
+
+        if wasTracked {
+            NotificationCenter.default.post(
+                name: Self.downloadDidCompleteNotification,
+                object: nil,
+                userInfo: ["url": tracked]
+            )
+        }
     }
 
     /// Forgets a download that is not going to land.
@@ -498,11 +538,15 @@ class CloudDownloadManager: NSObject, ObservableObject {
         }.value
     }
 
-    private func requestDownloadAndWait(_ url: URL, timeout: TimeInterval) async throws {
+    private func requestDownloadAndWait(
+        _ url: URL,
+        timeout: TimeInterval,
+        bypassAppICloudGate: Bool = false
+    ) async throws {
         if timeout > 0 {
-            await startDownloadNow(url, bypassAppICloudGate: false)
+            await startDownloadNow(url, bypassAppICloudGate: bypassAppICloudGate)
         } else {
-            await enqueueOrStartBackgroundDownload(url, bypassAppICloudGate: false)
+            await enqueueOrStartBackgroundDownload(url, bypassAppICloudGate: bypassAppICloudGate)
             throw CloudDownloadError.downloadPending
         }
 
@@ -536,8 +580,11 @@ class CloudDownloadManager: NSObject, ObservableObject {
             throw CloudDownloadError.fileNotFound
         }
 
-        // Early check for iCloud authentication issues or systematic failures
-        if AppCoordinator.shared.iCloudStatus == .authenticationRequired || !AppCoordinator.shared.isiCloudAvailable || hasDetectedSystematicFailure {
+        // Early check for iCloud authentication issues or systematic failures.
+        // Linked iCloud Drive folders remain downloadable via their own
+        // security scope even when Cosmos's own iCloud container is off.
+        let isInLinkedFolder = LinkedFolderStore.shared.folder(containing: url.path) != nil
+        if !isInLinkedFolder && (AppCoordinator.shared.iCloudStatus == .authenticationRequired || !AppCoordinator.shared.isiCloudAvailable || hasDetectedSystematicFailure) {
             if inspection.isUbiquitous, !inspection.isLocallyResident {
                 throw CloudDownloadError.downloadPending
             }
@@ -554,7 +601,7 @@ class CloudDownloadManager: NSObject, ObservableObject {
                 } else if nsError.domain == NSCocoaErrorDomain && (nsError.code == 256 || nsError.code == 257) {
                     throw CloudDownloadError.accessDenied
                 }
-                try await requestDownloadAndWait(url, timeout: downloadTimeout)
+                try await requestDownloadAndWait(url, timeout: downloadTimeout, bypassAppICloudGate: isInLinkedFolder)
                 return
             }
 
@@ -564,7 +611,7 @@ class CloudDownloadManager: NSObject, ObservableObject {
                 resetFailureCount()
                 return
             case .notDownloaded, .none, _:
-                try await requestDownloadAndWait(url, timeout: downloadTimeout)
+                try await requestDownloadAndWait(url, timeout: downloadTimeout, bypassAppICloudGate: isInLinkedFolder)
                 return
             }
         }
@@ -723,9 +770,10 @@ class CloudDownloadManager: NSObject, ObservableObject {
         startProgressQueryIfNeeded()
         ensureFallbackMonitorRunning()
 
+        let downloadTarget = inspection.downloadTargetURL
         let startError: Error? = await Task.detached(priority: .utility) {
             do {
-                try FileManager.default.startDownloadingUbiquitousItem(at: url)
+                try FileManager.default.startDownloadingUbiquitousItem(at: downloadTarget)
                 return nil
             } catch {
                 return error

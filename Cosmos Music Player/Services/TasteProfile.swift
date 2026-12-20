@@ -160,7 +160,8 @@ struct TasteProfile {
             played += 1
             if let last = lastHeard[listen.id], listen.at.timeIntervalSince(last) < 7 * 86_400 { repeats += 1 }
             lastHeard[listen.id] = listen.at
-            profile.hourShare[calendar.component(.hour, from: listen.at)] += 1
+            let hour = min(max(calendar.component(.hour, from: listen.at), 0), 23)
+            profile.hourShare[hour] += 1
             if calendar.isDateInWeekend(listen.at) { weekendListens += 1 }
             if let route = listen.route { routeCounts[route, default: 0] += 1; routed += 1 }
             let recent = recency(listen.at, halfLife: 21) * max(listen.weight, 0)

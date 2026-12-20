@@ -143,6 +143,7 @@ struct AlbumsScreen: View {
         }
         .onAppear(perform: loadAlbums)
         .task(id: TrackSearchIndex.identity(for: allTracks)) {
+            loadAlbums()
             indexArtworkTracks()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LibraryNeedsRefresh"))) { _ in

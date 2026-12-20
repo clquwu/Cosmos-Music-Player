@@ -73,6 +73,17 @@ final class PlaylistAndICloudSyncTests: XCTestCase {
         XCTAssertEqual(cloudItems.map(\.trackStableId), ["unit-track-b", "unit-track-d"])
         XCTAssertEqual(cloudItems.map(\.position), [0, 1])
 
+        // Cloud replacement with duplicate IDs deduplicates while preserving order (#149 / PR #151)
+        try db.replacePlaylistFromCloud(
+            playlistId: playlistId,
+            title: "Cloud Edited Title",
+            updatedAt: newerCloudTimestamp + 10,
+            trackStableIds: ["unit-track-d", "unit-track-b", "unit-track-d"]
+        )
+        let dedupedCloudItems = try db.getPlaylistItems(playlistId: playlistId)
+        XCTAssertEqual(dedupedCloudItems.map(\.trackStableId), ["unit-track-d", "unit-track-b"])
+        XCTAssertEqual(dedupedCloudItems.map(\.position), [0, 1])
+
         // Delete playlist removes it cleanly
         try db.deletePlaylist(playlistId: playlistId)
         createdPlaylistIds.removeAll { $0 == playlistId }

@@ -124,20 +124,22 @@ struct QueueManagementView: View {
         // Calculate the actual destination index
         let actualDestination = sourceIndex < destination ? destination - 1 : destination
 
-        // Create new queue with the move applied
+        // Create new queue with the move applied (bounds-checked against concurrent queue updates)
         var newQueue = playerEngine.playbackQueue
+        guard newQueue.indices.contains(sourceIndex) else { return }
+        let clampedDestination = min(max(actualDestination, 0), newQueue.count - 1)
         let movedTrack = newQueue.remove(at: sourceIndex)
-        newQueue.insert(movedTrack, at: actualDestination)
+        newQueue.insert(movedTrack, at: clampedDestination)
 
         // Calculate new current index
         var newCurrentIndex = playerEngine.currentIndex
         if sourceIndex == playerEngine.currentIndex {
             // The currently playing track was moved
-            newCurrentIndex = actualDestination
-        } else if sourceIndex < playerEngine.currentIndex && actualDestination >= playerEngine.currentIndex {
+            newCurrentIndex = clampedDestination
+        } else if sourceIndex < playerEngine.currentIndex && clampedDestination >= playerEngine.currentIndex {
             // Track moved from before current to after current
             newCurrentIndex -= 1
-        } else if sourceIndex > playerEngine.currentIndex && actualDestination <= playerEngine.currentIndex {
+        } else if sourceIndex > playerEngine.currentIndex && clampedDestination <= playerEngine.currentIndex {
             // Track moved from after current to before current
             newCurrentIndex += 1
         }
@@ -161,7 +163,7 @@ struct QueueManagementView: View {
         var removedTrackIds: [String] = []
 
         // Sort descending to remove from end first
-        for index in deletableOffsets.sorted().reversed() {
+        for index in deletableOffsets.sorted().reversed() where newQueue.indices.contains(index) {
             removedTrackIds.append(newQueue[index].stableId)
             newQueue.remove(at: index)
             if index < newCurrentIndex {

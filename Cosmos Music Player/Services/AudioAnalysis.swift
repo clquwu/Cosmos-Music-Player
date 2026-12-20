@@ -72,8 +72,7 @@ enum AudioAnalyzer {
               format.channelCount > 0, format.channelCount <= 32,
               file.length > 0 else { return nil }
         let range = excerptRange(length: file.length, rate: format.sampleRate)
-        guard range.count > 0, range.count <= Int64(UInt32.max),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)) else { return nil }
+        guard range.count > 0, range.count <= Int64(UInt32.max) else { return nil }
         // `AVAudioFile.framePosition` calls ExtAudioFileSeek and raises an
         // Objective-C NSException via `_AVAE_CheckNoErr` on corrupt/truncated
         // or inaccurate-VBR files. Catch it and return nil so `excerpt(of:)`
@@ -87,80 +86,158 @@ enum AudioAnalyzer {
                 return nil
             }
         }
-        var readSucceeded = false
-        do {
-            try ObjCExceptionCatcher.tryCatch {
-                readSucceeded = (try? file.read(into: buffer, frameCount: AVAudioFrameCount(range.count))) != nil
+        return convertStreamingToMono(sourceFormat: format, totalFrames: range.count) { buffer, framesToRead in
+            var ok = false
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    ok = (try? file.read(into: buffer, frameCount: framesToRead)) != nil
+                }
+            } catch {
+                return false
             }
-        } catch {
-            return nil
+            return ok && buffer.frameLength > 0
         }
-        guard readSucceeded, buffer.frameLength > 0 else { return nil }
-        return mono(buffer)
     }
 
     nonisolated private static func decoderExcerpt(_ url: URL) -> [Float]? {
         let ext = url.pathExtension.lowercased()
-        let decoder: any PCMDecoding
+        var decoderBox: (any PCMDecoding)?
         do {
-            if AudioDecoder.handlesPaths(withExtension: ext) {
-                decoder = try AudioDecoder(url: url)
-            } else if DSDDecoder.handlesPaths(withExtension: ext) {
-                // PCM, never DoP: this is maths on samples, not a DAC.
-                decoder = try DSDPCMDecoder(decoder: DSDDecoder(url: url))
-            } else {
-                return nil
+            try ObjCExceptionCatcher.tryCatch {
+                if AudioDecoder.handlesPaths(withExtension: ext) {
+                    decoderBox = try? AudioDecoder(url: url)
+                } else if DSDDecoder.handlesPaths(withExtension: ext) {
+                    // PCM, never DoP: this is maths on samples, not a DAC.
+                    if let dsd = try? DSDDecoder(url: url) {
+                        decoderBox = try? DSDPCMDecoder(decoder: dsd)
+                    }
+                }
+                if let dec = decoderBox, (try? dec.open()) == nil {
+                    decoderBox = nil
+                }
             }
-            try decoder.open()
         } catch {
             return nil
         }
-        defer { try? decoder.close() }
+        guard let decoder = decoderBox else { return nil }
+        defer {
+            try? ObjCExceptionCatcher.tryCatch {
+                try? decoder.close()
+            }
+        }
         let format = decoder.processingFormat
         guard format.sampleRate.isFinite, format.sampleRate > 0, format.sampleRate <= 1_000_000,
               format.channelCount > 0, format.channelCount <= 32 else { return nil }
         // Length unknown (some Ogg streams): the opening seconds will do.
         let length = decoder.length > 0 ? decoder.length : Int64(format.sampleRate * excerptSeconds)
         var range = excerptRange(length: length, rate: format.sampleRate)
-        if range.start > 0, !decoder.supportsSeeking || (try? decoder.seek(to: range.start)) == nil {
-            range.start = 0
+        if range.start > 0 {
+            var sought = false
+            try? ObjCExceptionCatcher.tryCatch {
+                if decoder.supportsSeeking, (try? decoder.seek(to: range.start)) != nil {
+                    sought = true
+                }
+            }
+            if !sought {
+                range.start = 0
+            }
         }
-        guard range.count > 0, range.count <= Int64(UInt32.max),
-              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(range.count)),
-              (try? decoder.decode(into: buffer, length: AVAudioFrameCount(range.count))) != nil else { return nil }
-        return mono(buffer)
+        guard range.count > 0, range.count <= Int64(UInt32.max) else { return nil }
+        return convertStreamingToMono(sourceFormat: format, totalFrames: range.count) { buffer, framesToRead in
+            // Guard against `-[AVAudioPCMBuffer setFrameLength:]` NSException
+            // thrown by SFBMPEGDecoder on malformed MPEG frames (crash wH7QO7qVUaxujK2WMXOpt).
+            var ok = false
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    ok = (try? decoder.decode(into: buffer, length: framesToRead)) != nil
+                }
+            } catch {
+                return false
+            }
+            return ok && buffer.frameLength > 0
+        }
     }
 
-    /// Down to one channel at `sampleRate`, as plain floats. AVAudioConverter
-    /// takes whatever the decoder hands out - integer, float, any channel
-    /// count, DSD's 352.8 kHz - so each decoder needs no case of its own.
-    nonisolated private static func mono(_ buffer: AVAudioPCMBuffer) -> [Float]? {
-        guard buffer.frameLength > 0,
-              buffer.format.sampleRate.isFinite, buffer.format.sampleRate > 0,
-              buffer.format.channelCount > 0,
+    /// Streams audio in bounded 8,192-frame chunks through AVAudioConverter to
+    /// 11.025 kHz mono floats. Decoding Hi-Res/DSD (up to 705.6 kHz multi-channel)
+    /// into a single 10-second PCM buffer previously allocated 46-170 MB at once,
+    /// risking Jetsam/OOM kills in background or foreground analysis (#145).
+    nonisolated private static func convertStreamingToMono(
+        sourceFormat: AVAudioFormat,
+        totalFrames: Int64,
+        readChunk: @escaping (AVAudioPCMBuffer, AVAudioFrameCount) -> Bool
+    ) -> [Float]? {
+        guard totalFrames > 0,
+              sourceFormat.sampleRate.isFinite, sourceFormat.sampleRate > 0,
+              sourceFormat.channelCount > 0,
               let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: buffer.format, to: target) else { return nil }
+              let converter = AVAudioConverter(from: sourceFormat, to: target) else { return nil }
         converter.downmix = true
         // The lowest quality resampler is the fastest, and what is measured
         // here (level, centroid, onsets) does not hear its small aliasing.
         converter.sampleRateConverterQuality = AVAudioQuality.min.rawValue
-        let estimatedFrames = Double(buffer.frameLength) * sampleRate / buffer.format.sampleRate
-        guard estimatedFrames.isFinite, estimatedFrames >= 0, estimatedFrames < Double(UInt32.max - 2048) else { return nil }
-        let capacity = AVAudioFrameCount(estimatedFrames) + 2048
-        guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
-        var supplied = false
-        var error: NSError?
-        let status = converter.convert(to: output, error: &error) { _, inputStatus in
-            if supplied {
-                inputStatus.pointee = .endOfStream
+
+        // Keep chunk capacity >= 8192 so MPEG/FLAC frame decoders never exceed
+        // buffer capacity when filling a packet.
+        let chunkCapacity: AVAudioFrameCount = 8192
+        guard let chunkBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: chunkCapacity) else {
+            return nil
+        }
+
+        let estimatedOutFrames = Double(totalFrames) * sampleRate / sourceFormat.sampleRate
+        guard estimatedOutFrames.isFinite, estimatedOutFrames >= 0, estimatedOutFrames < Double(UInt32.max - 4096) else {
+            return nil
+        }
+        let outChunkCapacity: AVAudioFrameCount = 4096
+        guard let outputChunk = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: outChunkCapacity) else {
+            return nil
+        }
+
+        var result: [Float] = []
+        result.reserveCapacity(Int(estimatedOutFrames) + 2048)
+        var remainingInputFrames = totalFrames
+        var reachedEnd = false
+
+        while !reachedEnd {
+            outputChunk.frameLength = 0
+            var error: NSError?
+            var status: AVAudioConverterOutputStatus = .error
+            do {
+                try ObjCExceptionCatcher.tryCatch {
+                    status = converter.convert(to: outputChunk, error: &error) { _, inputStatus in
+                        if remainingInputFrames <= 0 {
+                            inputStatus.pointee = .endOfStream
+                            return nil
+                        }
+                        let toRead = AVAudioFrameCount(min(remainingInputFrames, Int64(chunkCapacity)))
+                        chunkBuffer.frameLength = 0
+                        if readChunk(chunkBuffer, toRead), chunkBuffer.frameLength > 0 {
+                            remainingInputFrames -= Int64(chunkBuffer.frameLength)
+                            inputStatus.pointee = .haveData
+                            return chunkBuffer
+                        } else {
+                            remainingInputFrames = 0
+                            inputStatus.pointee = .endOfStream
+                            return nil
+                        }
+                    }
+                }
+            } catch {
                 return nil
             }
-            supplied = true
-            inputStatus.pointee = .haveData
-            return buffer
+
+            if status == .error {
+                return nil
+            }
+            if outputChunk.frameLength > 0, let data = outputChunk.floatChannelData {
+                result.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(outputChunk.frameLength)))
+            }
+            if status == .endOfStream || status == .inputRanDry {
+                reachedEnd = true
+            }
         }
-        guard status != .error, output.frameLength > 0, let data = output.floatChannelData else { return nil }
-        return Array(UnsafeBufferPointer(start: data[0], count: Int(output.frameLength)))
+
+        return result.isEmpty ? nil : result
     }
 
     // MARK: Measuring
@@ -209,9 +286,11 @@ enum AudioAnalyzer {
         var real = [Float](repeating: 0, count: half)
         var imaginary = [Float](repeating: 0, count: half)
         var magnitudes = [Float](repeating: 0, count: half)
+        var scaled = [Float](repeating: 0, count: half)
         var compressed = [Float](repeating: 0, count: half)
         var previous = [Float](repeating: 0, count: half)
         var difference = [Float](repeating: 0, count: half)
+        var rectified = [Float](repeating: 0, count: half)
         var flux: [Float] = []
         flux.reserveCapacity((samples.count - n) / hop + 1)
         var centroidSum = 0.0
@@ -251,12 +330,13 @@ enum AudioAnalyzer {
 
             // log(1 + 100 x): quiet partials count, the loudest do not drown
             // everything - the usual compression before onset detection.
-            vDSP_vsmul(magnitudes, 1, &scale, &compressed, 1, vDSP_Length(half))
-            vvlog1pf(&compressed, compressed, &count)
+            // Separate input/output buffers avoid Swift exclusivity violations.
+            vDSP_vsmul(magnitudes, 1, &scale, &scaled, 1, vDSP_Length(half))
+            vvlog1pf(&compressed, scaled, &count)
             vDSP_vsub(previous, 1, compressed, 1, &difference, 1, vDSP_Length(half))
-            vDSP_vthr(difference, 1, &zero, &difference, 1, vDSP_Length(half))
+            vDSP_vthr(difference, 1, &zero, &rectified, 1, vDSP_Length(half))
             var rise: Float = 0
-            vDSP_sve(difference, 1, &rise, vDSP_Length(half))
+            vDSP_sve(rectified, 1, &rise, vDSP_Length(half))
             flux.append(start == 0 ? 0 : rise)
             swap(&previous, &compressed)
             start += hop

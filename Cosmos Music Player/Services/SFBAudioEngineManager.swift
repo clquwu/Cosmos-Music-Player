@@ -243,7 +243,9 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 engine.detach(attachedEQ)
             }
 
-            engine.connect(upstreamNode, to: engine.mainMixerNode, format: reconnectFormat.sampleRate > 0 ? reconnectFormat : nil)
+            try? ObjCExceptionCatcher.tryCatch {
+                engine.connect(upstreamNode, to: engine.mainMixerNode, format: reconnectFormat.sampleRate > 0 ? reconnectFormat : nil)
+            }
             print("🔗 Restored \(upstreamNode) → mainMixerNode after EQ/Reverb removal")
         } else {
             if let attachedReverb {
@@ -307,10 +309,21 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             return
         }
 
+        let existingEQOnMain = self.sfbEqualizer
+        let existingReverbOnMain = self.sfbReverb
+
+        final class EffectsAttachBox: @unchecked Sendable {
+            var eq: AVAudioUnitEQ?
+            var reverb: AVAudioUnitReverb?
+            var failed = false
+            var shouldRetry = false
+        }
+        let attachResult = EffectsAttachBox()
+
         player.modifyProcessingGraph { [weak self] engine in
             guard let self else { return }
 
-            var equalizer = self.sfbEqualizer
+            var equalizer = existingEQOnMain
             if equalizer == nil {
                 equalizer = engine.attachedNodes.compactMap { $0 as? AVAudioUnitEQ }.first
             }
@@ -331,8 +344,8 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             guard let equalizer else { return }
 
             var reverb: AVAudioUnitReverb?
-            if includeReverb {
-                reverb = self.sfbReverb ?? engine.attachedNodes.compactMap { $0 as? AVAudioUnitReverb }.first
+            if includeReverb && reverbEnabled {
+                reverb = existingReverbOnMain ?? engine.attachedNodes.compactMap { $0 as? AVAudioUnitReverb }.first
                 if reverb == nil {
                     let newReverb = AVAudioUnitReverb()
                     newReverb.loadFactoryPreset(reverbPreset.avPreset)
@@ -347,18 +360,8 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 }
             }
 
-            let eqBox = AVAudioUnitEQBox(node: equalizer)
-            let reverbBox = reverb.map { AVAudioUnitReverbBox(node: $0) }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.sfbEqualizer = eqBox.node
-                self.sfbReverb = reverbBox?.node
-                if reverbBox != nil {
-                    self.sfbAppliedReverbPreset = reverbPreset
-                }
-                self.applySFBEQSettings()
-                self.applySFBReverbSettings()
-            }
+            attachResult.eq = equalizer
+            attachResult.reverb = reverb
 
             // Check whether the desired chain is already wired into mainMixerNode.
             if let reverb {
@@ -424,9 +427,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                         engine.connect(upstreamNode, to: engine.mainMixerNode, format: nodeFormat.sampleRate > 0 ? nodeFormat : nil)
                     })
                     print("🔗 Restored direct connection after EQ/Reverb failure")
-                    Task { @MainActor [weak self] in
-                        self?.eqAttachmentFailed = true
-                    }
+                    attachResult.failed = true
                     return false
                 }
             }
@@ -455,13 +456,29 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             }
 
             print("⚠️ Unable to locate upstream node for SFBAudioEngine EQ/Reverb insertion")
+            attachResult.shouldRetry = retryCount < maxRetries
+        }
 
-            if retryCount < maxRetries {
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                    guard let self else { return }
-                    self.attachEqualizerToEngine(with: format, retryCount: retryCount + 1)
-                }
+        // Synchronously commit attached nodes on @MainActor right after
+        // modifyProcessingGraph completes, avoiding async Task races with
+        // stop()/resetAudioPlayer().
+        if let eq = attachResult.eq {
+            self.sfbEqualizer = eq
+            self.sfbReverb = attachResult.reverb
+            if attachResult.reverb != nil {
+                self.sfbAppliedReverbPreset = reverbPreset
+            }
+            self.applySFBEQSettings()
+            self.applySFBReverbSettings()
+        }
+        if attachResult.failed {
+            self.eqAttachmentFailed = true
+        }
+        if attachResult.shouldRetry {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard let self else { return }
+                self.attachEqualizerToEngine(with: format, retryCount: retryCount + 1)
             }
         }
     }
@@ -479,6 +496,41 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
     private var doPRefusedPaths: Set<String> = []
     private var hasConfiguredSessionForLoadedDecoder = false
     private var hasReportedEndOfAudio = true
+    private var transportFadeTask: Task<Void, Never>?
+    private var transportFadeGeneration: UInt64 = 0
+
+    private func cancelTransportFade() {
+        transportFadeGeneration &+= 1
+        transportFadeTask?.cancel()
+        transportFadeTask = nil
+    }
+
+    private func rampMixerVolume(
+        on mixer: AVAudioMixerNode,
+        from startVolume: Float,
+        to endVolume: Float,
+        durationMs: Int = 18,
+        completion: (@MainActor () -> Void)? = nil
+    ) {
+        cancelTransportFade()
+        let generation = transportFadeGeneration
+        let steps = 6
+        let stepNs = UInt64(max(1, durationMs / steps)) * 1_000_000
+        mixer.outputVolume = startVolume
+
+        transportFadeTask = Task { @MainActor [weak self, weak mixer] in
+            for step in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard let self, self.transportFadeGeneration == generation, !Task.isCancelled else { return }
+                guard let mixer else { return }
+                let fraction = Float(step) / Float(steps)
+                mixer.outputVolume = startVolume + (endVolume - startVolume) * fraction
+            }
+            guard let self, self.transportFadeGeneration == generation, !Task.isCancelled else { return }
+            self.transportFadeTask = nil
+            completion?()
+        }
+    }
 
     // EQ & Reverb integration for SFBAudioEngine (native approach following wiki)
     let eqManager = EQManager.shared
@@ -1428,9 +1480,20 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
                 throw error
             }
 
-            applyLevellingToMixer()
-            if player.isPaused {
+            cancelTransportFade()
+            let wasPaused = player.isPaused
+            let shouldFade = !loadedDecoderUsesDoP
+            let targetGain: Float = loadedDecoderUsesDoP ? 1 : levellingGain
+
+            if shouldFade {
+                player.mainMixerNode.outputVolume = 0
+            } else {
+                applyLevellingToMixer()
+            }
+
+            if wasPaused {
                 guard player.resume() else {
+                    if shouldFade { applyLevellingToMixer() }
                     throw NSError(domain: "SFBAudioEngineManager", code: 5, userInfo: [
                         NSLocalizedDescriptionKey: "SFBAudioEngine could not resume playback"
                     ])
@@ -1442,12 +1505,15 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
             hasReportedEndOfAudio = false
             resetPlaybackStallDetection()
             startUpdateTimer()
-            if let decoder = loadedDecoder {
-                // Speed first: it goes straight after the source, and the EQ
-                // then inserts itself between whatever feeds the mixer - the
-                // speed unit - and the mixer.
+            if !wasPaused, let decoder = loadedDecoder {
+                // Only wire effects on initial play (not on resume when already
+                // attached) so resuming doesn't acquire modifyProcessingGraph's
+                // lock mid-render and cause a pop (#153).
                 attachTimePitchToEngine()
                 attachEqualizerToEngine(with: decoder.processingFormat)
+            }
+            if shouldFade {
+                rampMixerVolume(on: player.mainMixerNode, from: 0, to: targetGain, durationMs: 18)
             }
             print("▶️ SFBAudioEngine resumed playback")
         } else {
@@ -1459,12 +1525,29 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
 
     func pause() {
         print("⏸️ SFBAudioEngineManager.pause() called")
+        cancelTransportFade()
 
-        // Pause the audio player
-        audioPlayer?.pause()
         isPlaying = false
         resetPlaybackStallDetection()
         updateTimer?.invalidate()
+
+        if let player = audioPlayer, !loadedDecoderUsesDoP, player.isPlaying {
+            // Smooth 18 ms fade-out before halting render to prevent an audible
+            // click/pop on pause (#153). Never scale volume on DoP streams.
+            let currentGain = player.mainMixerNode.outputVolume
+            if currentGain > 0.001 {
+                rampMixerVolume(on: player.mainMixerNode, from: currentGain, to: 0, durationMs: 18) { [weak self] in
+                    guard let self, !self.isPlaying else { return }
+                    self.audioPlayer?.pause()
+                    self.applyLevellingToMixer()
+                }
+            } else {
+                player.pause()
+                applyLevellingToMixer()
+            }
+        } else {
+            audioPlayer?.pause()
+        }
 
         // Do NOT deactivate the session here. PlayerEngine.pause() deliberately
         // keeps it active for the native backend, and deactivating with
@@ -1485,6 +1568,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
     /// already stopped the engine by the time the notification arrives, so
     /// doing so aborts the app (App Store crash group on 1.2.2).
     func stopEngineForInterruption() {
+        cancelTransportFade()
         resetPlaybackStallDetection()
 
         // `stop()`, not `pause()`.
@@ -1532,6 +1616,7 @@ class SFBAudioEngineManager: NSObject, ObservableObject, AudioPlayer.Delegate {
     var loadedURL: URL? { loadedDecoder == nil ? nil : currentTrack?.url }
 
     func stop() {
+        cancelTransportFade()
         hasReportedEndOfAudio = true
         gaplessNext = nil
         successorLevelling.clear()

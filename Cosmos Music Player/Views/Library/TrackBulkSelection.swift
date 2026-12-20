@@ -107,7 +107,12 @@ struct TrackBulkActionsModifier: ViewModifier {
                 settings.deleteFromLibraryOnly ? Localized.removeFromLibrary : Localized.deleteFilesConfirmation,
                 isPresented: $showDeleteConfirmation
             ) {
-                Button(settings.deleteFromLibraryOnly ? Localized.remove : Localized.delete, role: .destructive) { bulkDelete() }
+                if settings.deleteFromLibraryOnly {
+                    Button(Localized.removeFromLibrary) { bulkDelete(deleteFromDisk: false) }
+                    Button(Localized.deleteFile, role: .destructive) { bulkDelete(deleteFromDisk: true) }
+                } else {
+                    Button(Localized.delete, role: .destructive) { bulkDelete(deleteFromDisk: true) }
+                }
                 Button(Localized.cancel, role: .cancel) { }
             } message: {
                 Text(
@@ -171,24 +176,22 @@ struct TrackBulkActionsModifier: ViewModifier {
         exitBulkMode()
     }
 
-    private func bulkDelete() {
-        Task {
-            let deleteSettings = DeleteSettings.load()
-            for trackId in selectedTracks {
-                if let track = selectionPool.first(where: { $0.stableId == trackId }) {
-                    if deleteSettings.deleteFromLibraryOnly {
-                        DeleteSettings.addExcludedTrack(track.stableId, path: track.path, modificationDate: track.modificationDate)
-                    } else {
-                        try? FileManager.default.removeItem(at: URL(fileURLWithPath: track.path))
-                    }
-                    try? await DatabaseManager.shared.deleteTrack(byStableId: track.stableId)
-                }
-            }
-            NotificationCenter.default.post(
-                name: NSNotification.Name("LibraryNeedsRefresh"),
-                object: nil
-            )
+    private func bulkDelete(deleteFromDisk: Bool) {
+        let tracksToDelete = orderedSelectedTracks
+        guard !tracksToDelete.isEmpty else {
             exitBulkMode()
+            return
+        }
+        exitBulkMode()
+        Task {
+            do {
+                try await FileCleanupManager.shared.deleteTracks(
+                    tracksToDelete,
+                    deleteFilesFromDisk: deleteFromDisk
+                )
+            } catch {
+                print("❌ Failed to bulk delete tracks: \(error)")
+            }
         }
     }
 }

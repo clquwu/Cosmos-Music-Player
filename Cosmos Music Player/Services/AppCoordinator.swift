@@ -105,15 +105,19 @@ class AppCoordinator: ObservableObject {
         // Notify CloudDownloadManager about status change
         NotificationCenter.default.post(name: NSNotification.Name("iCloudAuthStatusChanged"), object: nil)
 
-        // Check if we should auto-scan based on last scan date
+        // Check if we should auto-scan based on last scan date (or once if this
+        // launch ran the one-time orphan-album recovery for issue #144).
         let settings = DeleteSettings.load()
         print("📅 Current lastLibraryScanDate: \(settings.lastLibraryScanDate?.description ?? "nil")")
-        let shouldAutoScan = shouldPerformAutoScan(
+        let needsOneTimeOrphanRecovery = databaseManager.didFlagOrphanAlbumsForRecoveryThisLaunch
+        let shouldAutoScan = needsOneTimeOrphanRecovery || shouldPerformAutoScan(
             lastScanDate: settings.lastLibraryScanDate,
             interval: settings.libraryScanInterval
         )
 
-        if shouldAutoScan {
+        if needsOneTimeOrphanRecovery {
+            print("🩺 One-time orphan-album recovery triggered on this launch - running refresh scan")
+        } else if shouldAutoScan {
             print("🔄 App launched after long time - starting automatic library scan")
         } else {
             print("⏭️ Recent app launch - skipping automatic scan (use manual sync button)")
@@ -181,6 +185,17 @@ class AppCoordinator: ObservableObject {
         // rather than being dropped behind `hasCompletedInitialIndexing`.
         if !shouldAutoScan {
             hasCompletedInitialIndexing = true
+
+            // If startup relocated container UUIDs or canonicalized legacy
+            // stable IDs, persist the updated playlist & favorite backups now
+            // while `startupStableIdRemapping` is active.
+            if !databaseManager.startupStableIdRemapping.isEmpty {
+                syncLibraryMetadataAfterChange()
+            }
+
+            // Catch newly dropped files in local Documents / Share Extension
+            // immediately even within the 24-hour full-scan cooldown.
+            libraryIndexer.checkForNewLocalDocumentsFiles()
         }
 
         // Notices songs deleted from iCloud Drive / Documents without waiting
@@ -251,20 +266,48 @@ class AppCoordinator: ObservableObject {
         print("NSUbiquitousContainers:",
               Bundle.main.object(forInfoDictionaryKey: "NSUbiquitousContainers") ?? "nil")
         
-        // Try to create the app folder
+        // Validate the iCloud Documents folder used for music storage (instead
+        // of creating an unused sibling directory outside Documents/).
         do {
-            let appFolderURL = containerURL.appendingPathComponent("Cosmos Player", isDirectory: true)
-            
-            if !FileManager.default.fileExists(atPath: appFolderURL.path) {
-                try FileManager.default.createDirectory(at: appFolderURL, 
-                                                     withIntermediateDirectories: true, 
-                                                     attributes: nil)
+            let musicFolderURL = containerURL.appendingPathComponent("Documents", isDirectory: true)
+            if !FileManager.default.fileExists(atPath: musicFolderURL.path) {
+                try FileManager.default.createDirectory(
+                    at: musicFolderURL,
+                    withIntermediateDirectories: true,
+                    attributes: nil
+                )
             }
-            
-            print("iCloud container set up at: \(appFolderURL)")
+            print("iCloud container set up at: \(musicFolderURL)")
             return .available
         } catch {
             return .error(error)
+        }
+    }
+
+    /// Re-evaluates iCloud availability when returning to the foreground, on
+    /// `.NSUbiquityIdentityDidChange`, or before a manual sync, so a transient
+    /// launch error or auth interruption recovers without restarting the app
+    /// (issue #145).
+    func refreshiCloudStatusIfNeeded(force: Bool = false) async {
+        guard force || iCloudStatus != .available || !isiCloudAvailable else { return }
+        await Task.detached(priority: .utility) {
+            StateManager.shared.prewarmiCloudContainer()
+        }.value
+        let status = await checkiCloudStatus()
+        let wasAvailable = isiCloudAvailable
+        iCloudStatus = status
+        isiCloudAvailable = (status == .available)
+        if isiCloudAvailable {
+            showSyncAlert = false
+            initializationError = nil
+            cloudDownloadManager.attemptRecovery()
+            await forceiCloudFolderCreation()
+        }
+        if wasAvailable != isiCloudAvailable || force {
+            NotificationCenter.default.post(name: NSNotification.Name("iCloudAuthStatusChanged"), object: nil)
+        }
+        if isiCloudAvailable && !wasAvailable {
+            ICloudDeletionMonitor.shared.activate()
         }
     }
     
@@ -276,7 +319,12 @@ class AppCoordinator: ObservableObject {
         print("🔄 Starting favorites sync...")
         do {
             print("📂 Loading saved favorites from storage...")
-            let savedFavorites = try stateManager.loadFavorites()
+            let rawSavedFavorites = try stateManager.loadFavorites()
+            let remapping = databaseManager.startupStableIdRemapping
+            var seenSaved = Set<String>()
+            let savedFavorites = rawSavedFavorites
+                .map { remapping[$0] ?? $0 }
+                .filter { seenSaved.insert($0).inserted }
             print("🗃️ Getting favorites from database...")
             let databaseFavorites = try databaseManager.getFavorites()
 
@@ -298,8 +346,8 @@ class AppCoordinator: ObservableObject {
                 print("📊 Final favorites count: \(finalFavorites.count)")
                 print("📊 Final favorites list: \(finalFavorites)")
                 
-                // Only save if there were actual changes
-                if finalFavorites != savedFavorites {
+                // Only save if there were actual changes (including remapped IDs)
+                if finalFavorites != rawSavedFavorites {
                     print("💾 Saving updated favorites...")
                     try stateManager.saveFavorites(finalFavorites)
                     print("💾 Updated saved favorites")
@@ -324,17 +372,35 @@ class AppCoordinator: ObservableObject {
         print("✅ Initial favorites sync completed")
     }
     
-    private func startLibraryIndexing() async {
-        libraryIndexer.start()
+    private func startLibraryIndexing(isManualSync: Bool = false) async {
+        libraryIndexer.start(isManualSync: isManualSync)
     }
     
-    private func startOfflineLibraryIndexing() async {
+    private func startOfflineLibraryIndexing(isManualSync: Bool = false) async {
         // In offline mode, we don't use NSMetadataQuery (iCloud specific)
         // Instead, we scan the app's Documents directory for music files
-        libraryIndexer.startOfflineMode()
+        libraryIndexer.startOfflineMode(isManualSync: isManualSync)
     }
     
     private func setupBindings() {
+        // Recover iCloud status automatically when identity changes or app foregrounds.
+        NotificationCenter.default.publisher(for: .NSUbiquityIdentityDidChange)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    await self?.refreshiCloudStatusIfNeeded(force: true)
+                }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.isInitialized else { return }
+                    await self.refreshiCloudStatusIfNeeded()
+                    self.libraryIndexer.checkForNewLocalDocumentsFiles()
+                }
+            }
+            .store(in: &cancellables)
         libraryIndexer.$completedScanGeneration
             .compactMap { $0 }
             .sink { [weak self] generation in
@@ -562,6 +628,19 @@ class AppCoordinator: ObservableObject {
         }
     }
     
+    /// Persists updated local/iCloud favorites and playlist backups after
+    /// startup stable-ID migrations or user-initiated track deletions.
+    func syncLibraryMetadataAfterChange() {
+        Task.detached(priority: .utility) { [databaseManager, stateManager] in
+            if let favorites = try? databaseManager.getFavorites() {
+                try? stateManager.saveFavorites(favorites)
+            }
+        }
+        if hasCompletedInitialIndexing {
+            syncPlaylistsToCloud()
+        }
+    }
+
     // Reads every playlist file out of the iCloud container and writes the
     // results to the database - all blocking work, so it runs off the main actor.
     nonisolated private func restorePlaylistsFromiCloud() async {
@@ -591,7 +670,11 @@ class AppCoordinator: ObservableObject {
                         continue
                     }
 
-                    let orderedCloudTrackIds = playlistState.items.map { $0.trackId }
+                    let remapping = databaseManager.startupStableIdRemapping
+                    var seenCloudIds = Set<String>()
+                    let orderedCloudTrackIds = playlistState.items
+                        .map { remapping[$0.trackId] ?? $0.trackId }
+                        .filter { seenCloudIds.insert($0).inserted }
                     let existingTrackIds = Set(try databaseManager
                         .getTracksByStableIds(orderedCloudTrackIds)
                         .map { $0.stableId })
@@ -628,7 +711,11 @@ class AppCoordinator: ObservableObject {
                         }
                     }
                 } else {
-                    let orderedCloudTrackIds = playlistState.items.map { $0.trackId }
+                    let remapping = databaseManager.startupStableIdRemapping
+                    var seenCloudIds = Set<String>()
+                    let orderedCloudTrackIds = playlistState.items
+                        .map { remapping[$0.trackId] ?? $0.trackId }
+                        .filter { seenCloudIds.insert($0).inserted }
                     let existingTrackIds = Set(try databaseManager
                         .getTracksByStableIds(orderedCloudTrackIds)
                         .map { $0.stableId })
@@ -739,7 +826,11 @@ class AppCoordinator: ObservableObject {
                     if currentItems.isEmpty {
                         print("🔄 Playlist '\(playlistState.title)' is empty, attempting to restore tracks...")
 
-                        let cloudTrackIds = playlistState.items.map { $0.trackId }
+                        let remapping = databaseManager.startupStableIdRemapping
+                        var seenIds = Set<String>()
+                        let cloudTrackIds = playlistState.items
+                            .map { remapping[$0.trackId] ?? $0.trackId }
+                            .filter { seenIds.insert($0).inserted }
                         let existingTrackIds = Set(try databaseManager
                             .getTracksByStableIds(cloudTrackIds)
                             .map { $0.stableId })
@@ -781,9 +872,18 @@ class AppCoordinator: ObservableObject {
             return
         }
 
-        // For manual sync, always attempt to re-index to catch new files
+        // Re-check iCloud status before scanning so a transient failure at
+        // launch or earlier auth error recovers cleanly (#145).
+        await refreshiCloudStatusIfNeeded()
+
+        // For manual sync, always attempt to re-index to catch new files and
+        // immediately reconcile deleted files / orphaned albums (#144).
         print("📋 Performing manual sync - user requested fresh library scan")
-        await startLibraryIndexing()
+        if isiCloudAvailable {
+            await startLibraryIndexing(isManualSync: true)
+        } else {
+            await startOfflineLibraryIndexing(isManualSync: true)
+        }
     }
     
     func getAllAlbums() throws -> [Album] {
@@ -992,7 +1092,10 @@ class AppCoordinator: ObservableObject {
                 for playlist in playlists {
                     guard let playlistId = playlist.id else { continue }
                     let dbPlaylistItems = try databaseManager.getPlaylistItems(playlistId: playlistId)
-                    let orderedTrackIds = dbPlaylistItems.map { $0.trackStableId }
+                    var seenOrdered = Set<String>()
+                    let orderedTrackIds = dbPlaylistItems
+                        .map { $0.trackStableId }
+                        .filter { seenOrdered.insert($0).inserted }
                     let validTrackIds: [String]
                     if preserveUnindexedItems {
                         validTrackIds = orderedTrackIds
@@ -1203,8 +1306,8 @@ class AppCoordinator: ObservableObject {
         do {
             if let playlistName = userInfo["mediaName"] as? String {
                 let playlists = try databaseManager.searchPlaylists(query: playlistName)
-                if let firstPlaylist = playlists.first {
-                    let playlistItems = try databaseManager.getPlaylistItems(playlistId: firstPlaylist.id!)
+                if let firstPlaylist = playlists.first, let playlistId = firstPlaylist.id {
+                    let playlistItems = try databaseManager.getPlaylistItems(playlistId: playlistId)
                     let trackStableIds = playlistItems.map { $0.trackStableId }
                     let tracks = try databaseManager.getTracksByStableIdsPreservingOrder(trackStableIds)
                     if let firstTrack = tracks.first {

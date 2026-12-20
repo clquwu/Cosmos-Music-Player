@@ -16,8 +16,10 @@ struct EQSettingsSheet: View {
             EQSettingsView()
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(Localized.done) {
+                        Button {
                             dismiss()
+                        } label: {
+                            Label(Localized.done, systemImage: "checkmark")
                         }
                     }
                 }
@@ -244,9 +246,25 @@ struct EQSettingsView: View {
                 let graphicEQString = try await eqManager.exportPreset(preset)
                 await MainActor.run {
                     let activityVC = UIActivityViewController(activityItems: [graphicEQString], applicationActivities: nil)
-                    if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-                       let rootViewController = windowScene.windows.first?.rootViewController {
-                        rootViewController.present(activityVC, animated: true)
+                    if let windowScene = UIApplication.shared.connectedScenes
+                        .compactMap({ $0 as? UIWindowScene })
+                        .first(where: { $0.activationState == .foregroundActive })
+                        ?? (UIApplication.shared.connectedScenes.first as? UIWindowScene),
+                       var presenter = (windowScene.windows.first(where: \.isKeyWindow) ?? windowScene.windows.first)?.rootViewController {
+                        while let presented = presenter.presentedViewController {
+                            presenter = presented
+                        }
+                        if let popover = activityVC.popoverPresentationController {
+                            popover.sourceView = presenter.view
+                            popover.sourceRect = CGRect(
+                                x: presenter.view.bounds.midX,
+                                y: presenter.view.bounds.midY,
+                                width: 0,
+                                height: 0
+                            )
+                            popover.permittedArrowDirections = []
+                        }
+                        presenter.present(activityVC, animated: true)
                     }
                 }
             } catch {

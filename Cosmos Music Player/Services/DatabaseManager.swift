@@ -44,14 +44,28 @@ class DatabaseManager: @unchecked Sendable {
     private var databaseInitializationFailureDescription: String?
     private let maxRetries = 3
     private let retryDelay: UInt64 = 500_000_000 // 0.5 seconds in nanoseconds
+    private let customDatabaseURL: URL?
+    private let customDocumentsURL: URL?
+    /// Tracks stable-ID remappings produced during startup migrations/relocations
+    /// so AppCoordinator can reconcile cloud/local JSON backups (favorites,
+    /// playlists) before syncing them back into SQLite.
+    private(set) var startupStableIdRemapping: [String: String] = [:]
+    /// True only on the single launch where the one-time `heal-orphan-album-tracks`
+    /// migration actually flagged albumless rows (issue #144), so recovery runs
+    /// once without defeating the user's scan cooldown on future launches.
+    private(set) var didFlagOrphanAlbumsForRecoveryThisLaunch = false
     /// Database setup is synchronous, while the actor-isolated bookmark store
     /// is asynchronous. Bookmark consumers wait on this one startup task so
     /// path-based stable IDs and bookmark keys become visible together.
     private var externalBookmarkMigrationTask: Task<Void, Never>?
 
-    static func generatePathStableId(forPath path: String) -> String {
-        let digest = SHA256.hash(data: Data(canonicalPath(path).utf8))
+    static func sha256Hex(_ string: String) -> String {
+        let digest = SHA256.hash(data: Data(string.utf8))
         return digest.compactMap { String(format: "%02x", $0) }.joined()
+    }
+
+    static func generatePathStableId(forPath path: String) -> String {
+        sha256Hex(canonicalPath(path))
     }
 
     static func standardizedPath(_ path: String) -> String {
@@ -117,6 +131,27 @@ class DatabaseManager: @unchecked Sendable {
         return nil
     }
 
+    /// Returns the `.../Containers/Data/Application/<UUID>/Documents` root
+    /// prefix for an iOS application data container path, if applicable.
+    static func applicationContainerDocumentsRoot(forPath path: String) -> String? {
+        let components = URL(fileURLWithPath: canonicalPath(path)).pathComponents
+
+        for documentsIndex in components.indices.reversed() where components[documentsIndex] == "Documents" {
+            guard documentsIndex >= 4,
+                  components[documentsIndex - 2] == "Application",
+                  components[documentsIndex - 3] == "Data",
+                  components[documentsIndex - 4] == "Containers",
+                  UUID(uuidString: components[documentsIndex - 1]) != nil else {
+                continue
+            }
+
+            let rootComponents = components[0...documentsIndex]
+            return NSString.path(withComponents: Array(rootComponents))
+        }
+
+        return nil
+    }
+
     /// Resolves a path saved under an earlier app-container UUID into the
     /// current Documents directory while preserving its relative subpath.
     static func relocatedApplicationDocumentsURL(
@@ -131,7 +166,7 @@ class DatabaseManager: @unchecked Sendable {
             $0.appendingPathComponent(String($1))
         }.standardizedFileURL
 
-        guard relocatedURL.path != standardizedPath(path) else { return nil }
+        guard Self.standardizedPath(relocatedURL.path) != Self.standardizedPath(path) else { return nil }
         return relocatedURL
     }
 
@@ -214,8 +249,33 @@ class DatabaseManager: @unchecked Sendable {
     }
 
     private init() {
+        self.customDatabaseURL = nil
+        self.customDocumentsURL = nil
         Perf.measure("Database open") {
             setupDatabaseWithRetry()
+        }
+    }
+
+    /// Isolated database initializer for unit tests (e.g. simulating upgrades
+    /// from earlier app versions or sandbox container UUID rotations).
+    internal init(databaseURL: URL, currentDocumentsURL: URL? = nil) throws {
+        self.customDatabaseURL = databaseURL
+        self.customDocumentsURL = currentDocumentsURL
+        try setupDatabase(isIsolatedTest: true)
+    }
+
+    /// In-memory database initializer matching the last-resort recovery fallback.
+    internal init(inMemoryFallback: Bool) throws {
+        self.customDatabaseURL = nil
+        self.customDocumentsURL = nil
+        var configuration = Configuration()
+        configuration.prepareDatabase { db in
+            try db.execute(sql: "PRAGMA foreign_keys = ON")
+        }
+        dbWriter = try DatabaseQueue(configuration: configuration)
+        databaseInitializationFailureDescription = nil
+        if inMemoryFallback {
+            try createTables()
         }
     }
 
@@ -298,8 +358,8 @@ class DatabaseManager: @unchecked Sendable {
             || databaseError.resultCode == .SQLITE_NOTADB
     }
 
-    private func setupDatabase() throws {
-        let databaseURL = try getDatabaseURL()
+    private func setupDatabase(isIsolatedTest: Bool = false) throws {
+        let databaseURL = try customDatabaseURL ?? getDatabaseURL()
 
         // Use DatabasePool instead of DatabaseQueue to support concurrent reads
         // This is essential for CarPlay and other multi-threaded scenarios
@@ -308,7 +368,9 @@ class DatabaseManager: @unchecked Sendable {
         // lock there while iOS suspends the process kills the app with
         // 0xdead10cc. DatabaseSuspensionCoordinator posts
         // Database.suspendNotification when the app is about to be suspended.
-        configuration.observesSuspensionNotifications = true
+        if !isIsolatedTest {
+            configuration.observesSuspensionNotifications = true
+        }
         configuration.prepareDatabase { db in
             // Enable foreign key constraints
             try db.execute(sql: "PRAGMA foreign_keys = ON")
@@ -319,7 +381,7 @@ class DatabaseManager: @unchecked Sendable {
         // below write to it. Ask iOS for background time BEFORE opening the
         // pool so a launch that backgrounds or suspends immediately is not
         // killed with 0xdead10cc mid-recovery or mid-transaction.
-        let startupTaskToken: MainActorBackgroundTaskToken? = Thread.isMainThread
+        let startupTaskToken: MainActorBackgroundTaskToken? = (!isIsolatedTest && Thread.isMainThread)
             ? MainActor.assumeIsolated { MainActorBackgroundTaskToken(name: "DatabaseStartup") }
             : nil
         defer {
@@ -337,12 +399,52 @@ class DatabaseManager: @unchecked Sendable {
         // After the startup migrations below (a main-queue hop, so they are
         // never interrupted): suspend the new database if the app is
         // already meant to be suspended.
-        DispatchQueue.main.async {
-            MainActor.assumeIsolated { DatabaseSuspensionCoordinator.shared.databaseDidOpen() }
+        if !isIsolatedTest {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { DatabaseSuspensionCoordinator.shared.databaseDidOpen() }
+            }
         }
 
         try Perf.measure("DB createTables") { try createTables() }
-        try Perf.measure("DB migrateIfNeeded") { try migrateDatabaseIfNeeded() }
+        try Perf.measure("DB migrateIfNeeded") { try migrateDatabaseIfNeeded(isIsolatedTest: isIsolatedTest) }
+
+        // Relocate local app-container Documents paths synchronously BEFORE any
+        // library scan runs. iOS rotates the sandbox container UUID on every app
+        // update: relocating in place preserves `track.id` (Recently Added order),
+        // audio analysis, favorites, playlists, and excluded-track tombstones.
+        let currentDocsURL = customDocumentsURL
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        var harvestedPreviousContainerRoots: [String] = []
+        if let currentDocsURL {
+            do {
+                harvestedPreviousContainerRoots = try Perf.measure("DB relocate app container") {
+                    try relocateApplicationDocumentsPathsIfNeeded(
+                        currentDocumentsURL: currentDocsURL
+                    )
+                }
+            } catch {
+                print("⚠️ App-container relocation failed (non-fatal): \(error)")
+            }
+        }
+
+        // Propagate the final transitively-composed stable-ID remapping ONCE
+        // after BOTH canonicalization and container relocation complete, so
+        // 1.2.3-1.2.5 upgrades that undergo `/private/var -> /var -> new UUID`
+        // map cleanly `A -> C` across exclusions, UserDefaults, bookmarks,
+        // artwork, and lyrics without concurrent migration tasks racing.
+        if !isIsolatedTest {
+            if let currentDocsURL {
+                DeleteSettings.relocateExcludedApplicationTracks(
+                    currentDocumentsURL: currentDocsURL,
+                    previousContainerRoots: harvestedPreviousContainerRoots,
+                    stableIdRemapping: startupStableIdRemapping
+                )
+            }
+            if !startupStableIdRemapping.isEmpty {
+                Self.migrateLocalUserDefaultsStableIds(startupStableIdRemapping)
+                migrateExternalFileBookmarkKeys(startupStableIdRemapping)
+            }
+        }
 
         // Split combined multi-artist rows ("A; B") left by the old parser
         // (issue #16), then heal libraries where deleted tracks left empty
@@ -545,7 +647,14 @@ class DatabaseManager: @unchecked Sendable {
                     last_played_at INTEGER DEFAULT 0,
                     folder_path TEXT,
                     is_folder_synced BOOLEAN DEFAULT 0,
-                    last_folder_sync INTEGER
+                    last_folder_sync INTEGER,
+                    custom_cover_image_path TEXT
+                )
+            """)
+
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS one_time_migration (
+                    name TEXT PRIMARY KEY
                 )
             """)
 
@@ -676,7 +785,7 @@ class DatabaseManager: @unchecked Sendable {
         }
     }
 
-    private func migrateDatabaseIfNeeded() throws {
+    private func migrateDatabaseIfNeeded(isIsolatedTest: Bool = false) throws {
         var stableIdRemapping: [String: String] = [:]
 
         try write { db in
@@ -825,6 +934,25 @@ class DatabaseManager: @unchecked Sendable {
                 try db.execute(sql: "INSERT OR IGNORE INTO one_time_migration (name) VALUES ('mp3-m4a-replaygain')")
             }
 
+            // Heal libraries affected by the earlier orphan-artist cascade bug
+            // where deleting an album-owner artist set track.album_id = NULL
+            // (issue #144): flag any albumless tracks for one-time tag refresh.
+            let orphanAlbumHealDone = try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM one_time_migration WHERE name = 'heal-orphan-album-tracks')"
+            ) ?? false
+            if !orphanAlbumHealDone {
+                try db.execute(sql: """
+                    UPDATE track SET tag_refresh_pending = 1
+                    WHERE album_id IS NULL
+                """)
+                if db.changesCount > 0 {
+                    self.didFlagOrphanAlbumsForRecoveryThisLaunch = true
+                    print("✅ Database: Flagged \(db.changesCount) albumless track(s) for album recovery")
+                }
+                try db.execute(sql: "INSERT OR IGNORE INTO one_time_migration (name) VALUES ('heal-orphan-album-tracks')")
+            }
+
             // Migration: Add custom_cover_image_path column to playlist table
             do {
                 try db.execute(sql: "ALTER TABLE playlist ADD COLUMN custom_cover_image_path TEXT")
@@ -891,168 +1019,109 @@ class DatabaseManager: @unchecked Sendable {
                 print("⚠️ Database migration: album_artist_link table setup failed: \(error)")
             }
 
-            // Both walks below are one-time: gated on user_version, which the
-            // identity walk stamps once it has converged.
-            let identityMigrationVersion = 1
+            // Unified canonical-path deduplication and stable-ID walk.
+            // Gated on PRAGMA user_version = 2 (or any remaining /private/ path)
+            // so upgrading from 1.2.3, 1.2.4, 1.2.5, 1.3.0, or 1.3.1 converges
+            // in one clean pass while preserving the oldest track.id (Recently
+            // Added order) and analyzed_* fields.
+            let identityMigrationVersion = 2
             let storedIdentityVersion = (try? Int.fetchOne(db, sql: "PRAGMA user_version")) ?? 0
+            let hasLegacyPrivatePaths = (try? Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS(SELECT 1 FROM track WHERE path LIKE '/private/%')"
+            )) ?? false
 
-            // Migration: remove true duplicates that point at the exact same file path.
-            // Do not deduplicate by filename; different album folders may legally contain same-named files.
-            //
-            // Once per database, with the identity walk: this too decoded the
-            // whole track table and standardized every path inside the launch
-            // write transaction on the main thread, on every launch. New rows
-            // are written with canonical paths and the identity walk merges
-            // spelling duplicates, so after that walk there is nothing for it.
-            if storedIdentityVersion < identityMigrationVersion {
+            if storedIdentityVersion < identityMigrationVersion || hasLegacyPrivatePaths {
                 do {
                     let allTracks = try Track.fetchAll(db)
-                    let groupedByPath = Dictionary(grouping: allTracks, by: { track in
-                        URL(fileURLWithPath: track.path).standardizedFileURL.path
+                    let groupedByCanonicalPath = Dictionary(grouping: allTracks, by: { track in
+                        Self.canonicalPath(track.path)
                     })
 
-                    for (path, duplicates) in groupedByPath where duplicates.count > 1 {
-                        let sorted = duplicates.sorted { ($0.id ?? 0) > ($1.id ?? 0) }
-                        let keep = sorted.first!
+                    var normalizedPathCount = 0
+                    var mergedDuplicateCount = 0
+                    var updatedIdCount = 0
 
+                    for (canonicalPath, group) in groupedByCanonicalPath {
+                        let canonicalStableId = Self.generatePathStableId(forPath: canonicalPath)
+
+                        // Preserve the oldest row (lowest id) so Recently Added
+                        // order (track.id DESC) never scrambles on upgrade.
+                        let sorted = group.sorted { ($0.id ?? Int64.max) < ($1.id ?? Int64.max) }
+                        guard var survivor = sorted.first else { continue }
+
+                        // Carry over audio analysis / artwork_path from any duplicate
+                        // if the oldest row lacked them.
+                        var survivorMetadataUpdated = false
                         for duplicate in sorted.dropFirst() {
-                            try db.execute(
-                                sql: "UPDATE OR IGNORE favorite SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(
-                                sql: "UPDATE playlist_item SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(
-                                sql: "UPDATE OR IGNORE track_artist SET track_stable_id = ? WHERE track_stable_id = ?",
-                                arguments: [keep.stableId, duplicate.stableId]
-                            )
-                            try db.execute(sql: "DELETE FROM favorite WHERE track_stable_id = ?", arguments: [duplicate.stableId])
-                            try db.execute(sql: "DELETE FROM playlist_item WHERE track_stable_id = ?", arguments: [duplicate.stableId])
-                            try db.execute(sql: "DELETE FROM track_artist WHERE track_stable_id = ?", arguments: [duplicate.stableId])
+                            if survivor.analyzedAt == nil, duplicate.analyzedAt != nil {
+                                survivor.analyzedEnergy = duplicate.analyzedEnergy
+                                survivor.analyzedBrightness = duplicate.analyzedBrightness
+                                survivor.analyzedTempo = duplicate.analyzedTempo
+                                survivor.analyzedAt = duplicate.analyzedAt
+                                survivorMetadataUpdated = true
+                            }
+                            if survivor.artworkPath == nil, let art = duplicate.artworkPath {
+                                survivor.artworkPath = art
+                                survivorMetadataUpdated = true
+                            }
+                            if duplicate.stableId != canonicalStableId {
+                                try self.mergeTrackReferences(db: db, from: duplicate.stableId, to: canonicalStableId)
+                                stableIdRemapping[duplicate.stableId] = canonicalStableId
+                            }
                             try Track.filter(Column("id") == duplicate.id).deleteAll(db)
+                            mergedDuplicateCount += 1
                         }
 
-                        print("✅ Database: Removed \(duplicates.count - 1) duplicate track row(s) for path: \(path)")
-                    }
-                } catch {
-                    print("⚠️ Database migration: Path duplicate cleanup failed: \(error)")
-                }
-            }
-
-            // Migration: filename-based stable IDs collapse same-named songs in different albums.
-            // Use normalized full paths so files in different folders remain distinct even with identical filenames.
-            //
-            // Runs once per database. It used to walk every track on every
-            // launch - a full-table fetch plus a filesystem-consulting
-            // standardizedFileURL and a SHA256 per row, inside one write
-            // transaction on the main thread. On large libraries that took
-            // seconds, and a launch that iOS suspended mid-walk (CarPlay, Siri,
-            // background audio, or the user leaving straight away) was killed
-            // with 0xdead10cc for holding the lock - every 1.2.5 crash report.
-            // saveTrack and the indexer already write canonical paths and
-            // path-based IDs, so once the walk has converged there is nothing
-            // left for it to find.
-            if storedIdentityVersion < identityMigrationVersion {
-                do {
-                    let tracks = try Track.fetchAll(db)
-                    var updatedCount = 0
-                    var mergedDuplicateCount = 0
-
-                    var normalizedPathCount = 0
-
-                    for track in tracks {
-                        // Normalise the stored spelling while we are already
-                        // walking every row. getTrack(byPath:) can only use the
-                        // index on track.path for spellings that match exactly, so
-                        // it used to fall back to loading the entire table and
-                        // standardizing each row in Swift - once per newly-seen
-                        // file, which made every scan quadratic in library size.
-                        // Storing the standardized spelling makes that fallback
-                        // unnecessary.
-                        let standardizedPath = Self.standardizedPath(track.path)
-                        if standardizedPath != track.path {
-                            let alreadyTaken = try Bool.fetchOne(
+                        // Check if any *other* row outside this path group already
+                        // holds canonicalStableId (shouldn't happen, but guard
+                        // against UNIQUE violation before updating survivor).
+                        if survivor.stableId != canonicalStableId {
+                            let existingOtherId = try Int64.fetchOne(
                                 db,
-                                sql: "SELECT EXISTS(SELECT 1 FROM track WHERE path = ? AND id IS NOT ?)",
-                                arguments: [standardizedPath, track.id]
-                            ) ?? false
+                                sql: "SELECT id FROM track WHERE stable_id = ? AND id IS NOT ?",
+                                arguments: [canonicalStableId, survivor.id]
+                            )
+                            if existingOtherId != nil {
+                                try self.mergeTrackReferences(db: db, from: survivor.stableId, to: canonicalStableId)
+                                stableIdRemapping[survivor.stableId] = canonicalStableId
+                                try Track.filter(Column("id") == survivor.id).deleteAll(db)
+                                mergedDuplicateCount += 1
+                                continue
+                            }
 
-                            // Another row already holds the normalised spelling -
-                            // the same file recorded twice. Leave this one for the
-                            // duplicate cleanup rather than creating a collision.
-                            if !alreadyTaken {
-                                try db.execute(
-                                    sql: "UPDATE track SET path = ? WHERE id = ?",
-                                    arguments: [standardizedPath, track.id]
-                                )
+                            let oldSurvivorStableId = survivor.stableId
+                            survivor.stableId = canonicalStableId
+                            survivor.path = canonicalPath
+                            try survivor.update(db)
+                            try self.mergeTrackReferences(db: db, from: oldSurvivorStableId, to: canonicalStableId)
+                            stableIdRemapping[oldSurvivorStableId] = canonicalStableId
+                            updatedIdCount += 1
+                            if oldSurvivorStableId != canonicalStableId {
                                 normalizedPathCount += 1
                             }
+                        } else if survivor.path != canonicalPath || survivorMetadataUpdated {
+                            if survivor.path != canonicalPath {
+                                normalizedPathCount += 1
+                            }
+                            survivor.path = canonicalPath
+                            try survivor.update(db)
                         }
-
-                        // Safe to recompute from the stored path: canonicalPath is
-                        // a pure function of the string, so this walk converges
-                        // instead of re-keying the row again on the next launch.
-                        let newStableId = Self.generatePathStableId(forPath: track.path)
-
-                        guard track.stableId != newStableId else {
-                            continue
-                        }
-
-                        // Another row may already hold the canonical ID: the same
-                        // file recorded twice, once under each spelling of
-                        // /private/var. The duplicate sweep above cannot see that
-                        // pair - it matches on exact path equality, and the two
-                        // spellings are not equal as strings. Blindly updating
-                        // would violate the UNIQUE index on stable_id and abort the
-                        // rest of this migration, so fold this row into the
-                        // survivor instead and keep going.
-                        let collidingId = try Int64.fetchOne(
-                            db,
-                            sql: "SELECT id FROM track WHERE stable_id = ? AND id IS NOT ?",
-                            arguments: [newStableId, track.id]
-                        )
-
-                        if collidingId != nil {
-                            try self.mergeTrackReferences(db: db, from: track.stableId, to: newStableId)
-                            try db.execute(sql: "DELETE FROM track WHERE id = ?", arguments: [track.id])
-                            stableIdRemapping[track.stableId] = newStableId
-                            mergedDuplicateCount += 1
-                            continue
-                        }
-
-                        try db.execute(
-                            sql: "UPDATE track SET stable_id = ? WHERE id = ?",
-                            arguments: [newStableId, track.id]
-                        )
-
-                        try self.mergeTrackReferences(db: db, from: track.stableId, to: newStableId)
-
-                        stableIdRemapping[track.stableId] = newStableId
-                        updatedCount += 1
                     }
 
                     if normalizedPathCount > 0 {
                         print("✅ Database: Normalised \(normalizedPathCount) stored track path(s)")
                     }
-
                     if mergedDuplicateCount > 0 {
-                        print("✅ Database: Merged \(mergedDuplicateCount) row(s) duplicated across path spellings")
+                        print("✅ Database: Merged \(mergedDuplicateCount) duplicate track row(s)")
+                    }
+                    if updatedIdCount > 0 {
+                        print("✅ Database: Migrated \(updatedIdCount) stable IDs to canonical path-based IDs")
                     }
 
-                    if updatedCount > 0 {
-                        print("✅ Database: Migrated \(updatedCount) stable IDs from filename-based to path-based")
-                    } else {
-                        print("ℹ️ Database: Stable IDs already path-based")
-                    }
-
-                    // Same transaction as the walk, so the marker only lands if
-                    // the walk's own writes do.
                     try db.execute(sql: "PRAGMA user_version = \(identityMigrationVersion)")
                 } catch {
-                    print("⚠️ Database migration: Path-based stable ID migration failed: \(error)")
-                    // Don't throw - allow app to continue and re-index will handle it
+                    print("⚠️ Database migration: Canonical identity migration failed: \(error)")
                 }
             }
 
@@ -1063,9 +1132,339 @@ class DatabaseManager: @unchecked Sendable {
             } catch {
                 print("⚠️ Database migration: Failed to create UNIQUE index on stable_id: \(error)")
             }
+
+            // Clean up any pre-existing duplicate playlist entries before enforcing
+            // uniqueness (issue #149 / PR #151), keeping the lowest position and
+            // compacting positions safely on any affected playlist.
+            do {
+                let affectedPlaylistIds = try Int64.fetchAll(db, sql: """
+                    SELECT DISTINCT p.playlist_id
+                    FROM playlist_item AS p
+                    WHERE EXISTS (
+                        SELECT 1 FROM playlist_item AS earlier
+                        WHERE earlier.playlist_id = p.playlist_id
+                          AND earlier.track_stable_id = p.track_stable_id
+                          AND (
+                              earlier.position < p.position
+                              OR (earlier.position = p.position AND earlier.rowid < p.rowid)
+                          )
+                    )
+                """)
+
+                if !affectedPlaylistIds.isEmpty {
+                    try db.execute(sql: """
+                        DELETE FROM playlist_item AS p
+                        WHERE EXISTS (
+                            SELECT 1 FROM playlist_item AS earlier
+                            WHERE earlier.playlist_id = p.playlist_id
+                              AND earlier.track_stable_id = p.track_stable_id
+                              AND (
+                                  earlier.position < p.position
+                                  OR (earlier.position = p.position AND earlier.rowid < p.rowid)
+                              )
+                        )
+                    """)
+
+                    for playlistId in affectedPlaylistIds {
+                        try self.compactPlaylistPositions(playlistId: playlistId, in: db)
+                    }
+                    print("✅ Database: Deduplicated playlist_item rows in \(affectedPlaylistIds.count) playlist(s)")
+                }
+
+                try db.execute(sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlist_item_unique_track ON playlist_item(playlist_id, track_stable_id)")
+                print("✅ Database: Created UNIQUE index on playlist_item(playlist_id, track_stable_id)")
+            } catch {
+                print("⚠️ Database migration: Failed to enforce unique playlist_item index: \(error)")
+            }
         }
 
-        migrateExternalFileBookmarkKeys(stableIdRemapping)
+        if !stableIdRemapping.isEmpty {
+            mergeStartupRemapping(stableIdRemapping)
+        }
+    }
+
+    /// Composes `newMap` into `startupStableIdRemapping` transitively so
+    /// multi-hop migrations (e.g. `/private/var/<oldUUID>` -> `/var/<oldUUID>`
+    /// -> `/var/<newUUID>`) always resolve every old ID to its final live ID.
+    private func mergeStartupRemapping(_ newMap: [String: String]) {
+        guard !newMap.isEmpty else { return }
+        for (existingOld, existingTarget) in Array(startupStableIdRemapping) {
+            if let chainedTarget = newMap[existingTarget] {
+                startupStableIdRemapping[existingOld] = chainedTarget
+            }
+        }
+        for (oldId, newId) in newMap where oldId != newId {
+            var resolvedTarget = newId
+            var visited: Set<String> = [oldId]
+            while let next = newMap[resolvedTarget], visited.insert(resolvedTarget).inserted {
+                resolvedTarget = next
+            }
+            startupStableIdRemapping[oldId] = resolvedTarget
+        }
+    }
+
+    /// Whether any track row is flagged for a one-time metadata backfill or
+    /// orphan-album recovery pass.
+    func hasPendingTagRefresh() -> Bool {
+        (try? read { db in
+            try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM track WHERE tag_refresh_pending != 0)") ?? false
+        }) ?? false
+    }
+
+    /// Synchronously relocates stored local app-container `Documents/` paths
+    /// after an iOS app update or restore rotates the sandbox container UUID.
+    /// Updating rows in place BEFORE any library scan runs preserves `track.id`
+    /// (Recently Added order), audio analysis, favorites, playlists, and
+    /// excluded-track tombstones. Returns any previous container roots observed.
+    @discardableResult
+    private func relocateApplicationDocumentsPathsIfNeeded(
+        currentDocumentsURL: URL
+    ) throws -> [String] {
+        let currentDocsCanonical = Self.canonicalPath(currentDocumentsURL.path)
+        var remapping: [String: String] = [:]
+        var previousRoots: Set<String> = []
+        var relocatedTrackCount = 0
+        var relocatedPlaylistCount = 0
+
+        try write { db in
+            // 1. Harvest any older app-container roots from tracks, playlists, and tombstones
+            // BEFORE modifying paths so legacy 1.2.3-1.2.5 flat exclusions can still match.
+            let candidateTracks = try Track
+                .filter(Column("path").like("%/Containers/Data/Application/%/Documents/%"))
+                .fetchAll(db)
+
+            for track in candidateTracks {
+                if let root = Self.applicationContainerDocumentsRoot(forPath: track.path),
+                   root != currentDocsCanonical {
+                    previousRoots.insert(root)
+                }
+            }
+
+            let candidatePlaylists = try Playlist
+                .filter(Column("folder_path").like("%/Containers/Data/Application/%/Documents/%"))
+                .fetchAll(db)
+            for playlist in candidatePlaylists {
+                if let fp = playlist.folderPath,
+                   let root = Self.applicationContainerDocumentsRoot(forPath: fp),
+                   root != currentDocsCanonical {
+                    previousRoots.insert(root)
+                }
+            }
+
+            let deletedFolderPaths = try String.fetchAll(
+                db,
+                sql: "SELECT folder_path FROM deleted_folder_playlist WHERE folder_path LIKE '%/Containers/Data/Application/%/Documents/%'"
+            )
+            for fp in deletedFolderPaths {
+                if let root = Self.applicationContainerDocumentsRoot(forPath: fp),
+                   root != currentDocsCanonical {
+                    previousRoots.insert(root)
+                }
+            }
+
+            let fileManager = FileManager.default
+
+            // 2. Relocate track rows in place (preserving track.id / Recently Added order).
+            for var track in candidateTracks {
+                guard let relocatedURL = Self.relocatedApplicationDocumentsURL(
+                    forStoredPath: track.path,
+                    currentDocumentsURL: currentDocumentsURL
+                ) else { continue }
+
+                let relocatedPath = Self.canonicalPath(relocatedURL.path)
+                guard fileManager.fileExists(atPath: relocatedPath) else { continue }
+
+                let oldStableId = track.stableId
+                let newStableId = Self.generatePathStableId(forPath: relocatedPath)
+
+                // Also relocate artwork_path if it pointed into the old app container.
+                var relocatedArtworkPath = track.artworkPath
+                if let oldArt = track.artworkPath,
+                   let newArtURL = Self.relocatedApplicationDocumentsURL(
+                       forStoredPath: oldArt,
+                       currentDocumentsURL: currentDocumentsURL
+                   ) {
+                    let candidateArt = Self.canonicalPath(newArtURL.path)
+                    if fileManager.fileExists(atPath: candidateArt) {
+                        relocatedArtworkPath = candidateArt
+                    }
+                }
+
+                if oldStableId != newStableId,
+                   var existingNew = try Track.filter(Column("stable_id") == newStableId).fetchOne(db) {
+                    // A scan before this fix may have already inserted a duplicate under
+                    // the new UUID. Keep whichever row has the older (lower) id so
+                    // Recently Added order is preserved, while keeping analyzed_* data.
+                    let oldId = track.id ?? Int64.max
+                    let newId = existingNew.id ?? Int64.max
+                    if oldId < newId {
+                        if track.analyzedAt == nil, existingNew.analyzedAt != nil {
+                            track.analyzedEnergy = existingNew.analyzedEnergy
+                            track.analyzedBrightness = existingNew.analyzedBrightness
+                            track.analyzedTempo = existingNew.analyzedTempo
+                            track.analyzedAt = existingNew.analyzedAt
+                        }
+                        try self.mergeTrackReferences(db: db, from: oldStableId, to: newStableId)
+                        try Track.filter(Column("id") == existingNew.id).deleteAll(db)
+                        track.stableId = newStableId
+                        track.path = relocatedPath
+                        track.artworkPath = relocatedArtworkPath ?? existingNew.artworkPath
+                        try track.update(db)
+                    } else {
+                        if existingNew.analyzedAt == nil, track.analyzedAt != nil {
+                            existingNew.analyzedEnergy = track.analyzedEnergy
+                            existingNew.analyzedBrightness = track.analyzedBrightness
+                            existingNew.analyzedTempo = track.analyzedTempo
+                            existingNew.analyzedAt = track.analyzedAt
+                        }
+                        existingNew.path = relocatedPath
+                        existingNew.artworkPath = existingNew.artworkPath ?? relocatedArtworkPath
+                        try existingNew.update(db)
+                        try self.mergeTrackReferences(db: db, from: oldStableId, to: newStableId)
+                        try Track.filter(Column("id") == track.id).deleteAll(db)
+                    }
+                    remapping[oldStableId] = newStableId
+                    relocatedTrackCount += 1
+                } else {
+                    track.stableId = newStableId
+                    track.path = relocatedPath
+                    track.artworkPath = relocatedArtworkPath
+                    try track.update(db)
+                    if oldStableId != newStableId {
+                        try self.mergeTrackReferences(db: db, from: oldStableId, to: newStableId)
+                        remapping[oldStableId] = newStableId
+                    }
+                    relocatedTrackCount += 1
+                }
+            }
+
+            // 3. Relocate folder-synced playlists even when autoCreateFolderPlaylists is off.
+            for var playlist in candidatePlaylists {
+                guard let oldFolderPath = playlist.folderPath,
+                      let relocatedFolder = Self.relocatedApplicationDocumentsURL(
+                          forStoredPath: oldFolderPath,
+                          currentDocumentsURL: currentDocumentsURL
+                      ) else { continue }
+                let newFolderPath = Self.canonicalPath(relocatedFolder.path)
+                guard fileManager.fileExists(atPath: newFolderPath) else { continue }
+                playlist.folderPath = newFolderPath
+                try playlist.update(db)
+                relocatedPlaylistCount += 1
+            }
+
+            // 4. Relocate deleted_folder_playlist tombstones so previously deleted
+            // folder playlists do not resurrect after an app-container UUID rotation.
+            for oldDeletedFolderPath in deletedFolderPaths {
+                guard let relocatedFolder = Self.relocatedApplicationDocumentsURL(
+                    forStoredPath: oldDeletedFolderPath,
+                    currentDocumentsURL: currentDocumentsURL
+                ) else { continue }
+                let newDeletedFolderPath = Self.canonicalPath(relocatedFolder.path)
+                guard newDeletedFolderPath != oldDeletedFolderPath else { continue }
+                try db.execute(
+                    sql: """
+                        INSERT OR IGNORE INTO deleted_folder_playlist (folder_path, deleted_at)
+                        SELECT ?, deleted_at FROM deleted_folder_playlist WHERE folder_path = ?
+                    """,
+                    arguments: [newDeletedFolderPath, oldDeletedFolderPath]
+                )
+                try db.execute(
+                    sql: "DELETE FROM deleted_folder_playlist WHERE folder_path = ?",
+                    arguments: [oldDeletedFolderPath]
+                )
+            }
+        }
+
+        if relocatedTrackCount > 0 || relocatedPlaylistCount > 0 {
+            print("📍 Database: Relocated \(relocatedTrackCount) local track(s) and \(relocatedPlaylistCount) folder playlist(s) to current app container")
+        }
+
+        if !remapping.isEmpty {
+            mergeStartupRemapping(remapping)
+        }
+
+        return Array(previousRoots)
+    }
+
+    /// Propagates stable-ID remappings to non-DB local stores synchronously:
+    /// DeleteSettings exclusions, CosmosPlayerState, and Recently Played IDs.
+    static func propagateExternalStableIdRemapping(_ remapping: [String: String]) {
+        guard !remapping.isEmpty else { return }
+        if let currentDocsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            DeleteSettings.relocateExcludedApplicationTracks(
+                currentDocumentsURL: currentDocsURL,
+                stableIdRemapping: remapping
+            )
+        }
+        migrateLocalUserDefaultsStableIds(remapping)
+    }
+
+    static func migrateLocalUserDefaultsStableIds(_ remapping: [String: String]) {
+        guard !remapping.isEmpty else { return }
+        let defaults = UserDefaults.standard
+
+        // 1. Saved player state (session restore & queue)
+        if var state = defaults.dictionary(forKey: "CosmosPlayerState") {
+            var changed = false
+            if let currentId = state["currentTrackStableId"] as? String,
+               let mapped = remapping[currentId] {
+                state["currentTrackStableId"] = mapped
+                changed = true
+            }
+            if let queueIds = state["queueTrackIds"] as? [String] {
+                let mappedQueue = queueIds.map { remapping[$0] ?? $0 }
+                if mappedQueue != queueIds {
+                    state["queueTrackIds"] = mappedQueue
+                    changed = true
+                }
+            }
+            if let origIds = state["originalQueueTrackIds"] as? [String] {
+                let mappedOrig = origIds.map { remapping[$0] ?? $0 }
+                if mappedOrig != origIds {
+                    state["originalQueueTrackIds"] = mappedOrig
+                    changed = true
+                }
+            }
+            if changed {
+                defaults.set(state, forKey: "CosmosPlayerState")
+            }
+        }
+
+        // 2. Recently played track IDs
+        let recentKey = "cosmos.recentlyPlayedTrackIds"
+        if let recentIds = defaults.stringArray(forKey: recentKey) {
+            var seen = Set<String>()
+            let mapped = recentIds.map { remapping[$0] ?? $0 }.filter { seen.insert($0).inserted }
+            if mapped != recentIds {
+                defaults.set(mapped, forKey: recentKey)
+            }
+        }
+    }
+
+    /// Re-indexes a playlist's `position` values to `0..<count` using a
+    /// two-phase negative-offset update so PRIMARY KEY (playlist_id, position)
+    /// can never collide even if positions are negative or sparse.
+    private func compactPlaylistPositions(playlistId: Int64, in db: Database) throws {
+        let items = try PlaylistItem
+            .filter(Column("playlist_id") == playlistId)
+            .order(Column("position"))
+            .fetchAll(db)
+        guard !items.isEmpty else { return }
+        let alreadyCompact = items.enumerated().allSatisfy { $0.element.position == $0.offset }
+        guard !alreadyCompact else { return }
+
+        for (index, item) in items.enumerated() {
+            try db.execute(
+                sql: "UPDATE playlist_item SET position = ? WHERE playlist_id = ? AND track_stable_id = ? AND position = ?",
+                arguments: [-(index + 1), playlistId, item.trackStableId, item.position]
+            )
+        }
+        for (index, item) in items.enumerated() {
+            try db.execute(
+                sql: "UPDATE playlist_item SET position = ? WHERE playlist_id = ? AND track_stable_id = ? AND position = ?",
+                arguments: [index, playlistId, item.trackStableId, -(index + 1)]
+            )
+        }
     }
 
     private func migrateExternalFileBookmarkKeys(_ stableIdRemapping: [String: String]) {
@@ -1163,32 +1562,37 @@ class DatabaseManager: @unchecked Sendable {
                 trackToSave.analyzedTempo = existing.analyzedTempo
                 trackToSave.analyzedAt = existing.analyzedAt
             }
+            // Preserve discovered folder artwork across metadata-only refreshes.
+            if trackToSave.artworkPath == nil {
+                trackToSave.artworkPath = existing.artworkPath
+            }
         }
 
         // Safety check: Remove any duplicates with the same path but different stable_id
         // This handles edge cases where migration didn't run or failed
-        let duplicates = try Track.filter(Column("path") == trackToSave.path && Column("stable_id") != trackToSave.stableId).fetchAll(db)
+        let duplicates = try Track
+            .filter(Column("path") == trackToSave.path && Column("stable_id") != trackToSave.stableId)
+            .order(Column("id"))
+            .fetchAll(db)
         if !duplicates.isEmpty {
             print("⚠️ Found \(duplicates.count) duplicate(s) for path: \(trackToSave.path)")
+            var adoptedId = trackToSave.id
             for duplicate in duplicates {
+                if adoptedId == nil, let dupId = duplicate.id {
+                    adoptedId = dupId
+                }
+                if trackToSave.analyzedAt == nil, duplicate.analyzedAt != nil,
+                   duplicate.modificationDate == trackToSave.modificationDate {
+                    trackToSave.analyzedEnergy = duplicate.analyzedEnergy
+                    trackToSave.analyzedBrightness = duplicate.analyzedBrightness
+                    trackToSave.analyzedTempo = duplicate.analyzedTempo
+                    trackToSave.analyzedAt = duplicate.analyzedAt
+                }
+                if trackToSave.artworkPath == nil, let dupArt = duplicate.artworkPath {
+                    trackToSave.artworkPath = dupArt
+                }
                 // Transfer favourites, playlist entries and artist links to the
                 // new stable ID.
-                //
-                // Through mergeTrackReferences rather than inline statements of
-                // its own, which is what this used to be. That copy moved
-                // `favorite` with a bare UPDATE, and `favorite.track_stable_id`
-                // is the table's PRIMARY KEY: when the surviving ID already had
-                // a favourite row, the UPDATE raised SQLITE_CONSTRAINT and took
-                // the whole write transaction down with it. `upsertTrack` is
-                // that transaction, so the track never got written at all - the
-                // scan recorded a file failure and the song stayed missing from
-                // the library, on every scan, with its file sitting right there.
-                //
-                // `UPDATE OR IGNORE` + `DELETE` is the correct shape and the one
-                // both sibling paths already used (the launch migration and
-                // mergeTrackReferences itself): a collision means the surviving
-                // row is already favourited, so dropping the duplicate's row
-                // preserves exactly the state the user sees.
                 try mergeTrackReferences(
                     db: db,
                     from: duplicate.stableId,
@@ -1197,6 +1601,9 @@ class DatabaseManager: @unchecked Sendable {
                 // Delete the duplicate
                 try Track.filter(Column("id") == duplicate.id).deleteAll(db)
                 print("🗑️ Removed duplicate track with old stable_id: \(duplicate.stableId)")
+            }
+            if trackToSave.id == nil {
+                trackToSave.id = adoptedId
             }
         }
 
@@ -1214,10 +1621,37 @@ class DatabaseManager: @unchecked Sendable {
     }
 
     private func mergeTrackReferences(db: Database, from oldStableId: String, to newStableId: String) throws {
+        guard oldStableId != newStableId else { return }
         try db.execute(
             sql: "UPDATE OR IGNORE favorite SET track_stable_id = ? WHERE track_stable_id = ?",
             arguments: [newStableId, oldStableId]
         )
+        // Drop oldStableId from any playlist that already contains newStableId,
+        // since PRIMARY KEY (playlist_id, position) will not trigger OR IGNORE
+        // on its own if the unique index wasn't present yet.
+        let affectedPlaylists = try Int64.fetchAll(
+            db,
+            sql: """
+                SELECT DISTINCT playlist_id FROM playlist_item
+                WHERE track_stable_id = ?
+                  AND playlist_id IN (
+                      SELECT playlist_id FROM playlist_item WHERE track_stable_id = ?
+                  )
+                """,
+            arguments: [oldStableId, newStableId]
+        )
+        if !affectedPlaylists.isEmpty {
+            try db.execute(
+                sql: """
+                    DELETE FROM playlist_item
+                    WHERE track_stable_id = ?
+                      AND playlist_id IN (
+                          SELECT playlist_id FROM playlist_item WHERE track_stable_id = ?
+                      )
+                    """,
+                arguments: [oldStableId, newStableId]
+            )
+        }
         try db.execute(
             sql: "UPDATE OR IGNORE playlist_item SET track_stable_id = ? WHERE track_stable_id = ?",
             arguments: [newStableId, oldStableId]
@@ -1229,6 +1663,9 @@ class DatabaseManager: @unchecked Sendable {
         try db.execute(sql: "DELETE FROM favorite WHERE track_stable_id = ?", arguments: [oldStableId])
         try db.execute(sql: "DELETE FROM playlist_item WHERE track_stable_id = ?", arguments: [oldStableId])
         try db.execute(sql: "DELETE FROM track_artist WHERE track_stable_id = ?", arguments: [oldStableId])
+        for playlistId in affectedPlaylists {
+            try compactPlaylistPositions(playlistId: playlistId, in: db)
+        }
     }
 
     private func normalizedDuplicateTitle(_ title: String) -> String {
@@ -1421,7 +1858,14 @@ class DatabaseManager: @unchecked Sendable {
             }
 
             if var existingNewTrack = try Track.filter(Column("stable_id") == newStableId).fetchOne(db) {
+                if existingNewTrack.analyzedAt == nil, oldTrack.analyzedAt != nil {
+                    existingNewTrack.analyzedEnergy = oldTrack.analyzedEnergy
+                    existingNewTrack.analyzedBrightness = oldTrack.analyzedBrightness
+                    existingNewTrack.analyzedTempo = oldTrack.analyzedTempo
+                    existingNewTrack.analyzedAt = oldTrack.analyzedAt
+                }
                 existingNewTrack.path = newPath
+                existingNewTrack.artworkPath = existingNewTrack.artworkPath ?? oldTrack.artworkPath
                 try existingNewTrack.update(db)
                 try self.mergeTrackReferences(db: db, from: oldStableId, to: newStableId)
                 try Track.filter(Column("stable_id") == oldStableId).deleteAll(db)
@@ -1438,9 +1882,9 @@ class DatabaseManager: @unchecked Sendable {
 
         // Outside the write block: mergeTrackReferences only reaches database
         // tables, and a genuinely moved file must keep its external bookmark,
-        // cover, and lyrics. ExternalBookmarkStore.migrate(_:) is a no-op if
-        // the caller already moved the key with refreshed bookmark data.
+        // exclusions, player state, cover, and lyrics.
         let remapping = [oldStableId: newStableId]
+        Self.propagateExternalStableIdRemapping(remapping)
         Task {
             _ = try? await ExternalBookmarkStore.shared.migrate(remapping)
             await Self.migrateStableIdKeyedCaches(remapping)
@@ -1604,9 +2048,42 @@ class DatabaseManager: @unchecked Sendable {
         artistIds: [Int64],
         in db: Database
     ) throws {
+        // Preserve the album's primary owner `album.artist_id` so a compilation
+        // or guest track without an explicit albumArtist tag never wipes out
+        // the album's primary artist link (which previously caused
+        // cleanupOrphanedLibraryEntries to cascade-delete the album, #144).
+        let primaryAlbumArtistId = try Int64.fetchOne(
+            db,
+            sql: "SELECT artist_id FROM album WHERE id = ?",
+            arguments: [albumId]
+        )
+
+        var mergedIds: [Int64] = []
+        var seen = Set<Int64>()
+        if let primaryAlbumArtistId, seen.insert(primaryAlbumArtistId).inserted {
+            mergedIds.append(primaryAlbumArtistId)
+        }
+        for artistId in artistIds where seen.insert(artistId).inserted {
+            mergedIds.append(artistId)
+        }
+
+        if artistIds.isEmpty {
+            // Only ensure the primary album artist link exists; don't wipe others.
+            for (position, artistId) in mergedIds.enumerated() {
+                try db.execute(
+                    sql: """
+                        INSERT OR IGNORE INTO album_artist_link (album_id, artist_id, position)
+                        VALUES (?, ?, ?)
+                    """,
+                    arguments: [albumId, artistId, position]
+                )
+            }
+            return
+        }
+
         try db.execute(sql: "DELETE FROM album_artist_link WHERE album_id = ?", arguments: [albumId])
 
-        for (position, artistId) in artistIds.enumerated() {
+        for (position, artistId) in mergedIds.enumerated() {
             try db.execute(
                 sql: """
                     INSERT OR IGNORE INTO album_artist_link (album_id, artist_id, position)
@@ -1807,6 +2284,9 @@ class DatabaseManager: @unchecked Sendable {
                     return existing
                 }
 
+                // Conflicting years mean genuinely different albums
+                if let existingYear = existing.year, let year, existingYear != year { continue }
+
                 // Check for very similar titles (minor differences)
                 if self.areSimilarTitles(existingNormalized, normalizedTitle) {
                     return existing
@@ -1848,15 +2328,15 @@ class DatabaseManager: @unchecked Sendable {
             .components(separatedBy: .punctuationCharacters).joined()
             .components(separatedBy: .whitespaces).joined()
 
+        // Only check equality/substring matching if both cleaned strings are
+        // non-empty (prevents punctuation-only titles from collapsing together)
+        guard !clean1.isEmpty && !clean2.isEmpty else {
+            return false
+        }
+
         // If they're identical after removing punctuation and whitespace, consider them the same
         if clean1 == clean2 {
             return true
-        }
-
-        // Only check substring matching if the strings are both non-empty and share the same script
-        // This prevents Thai albums from matching English albums
-        guard !clean1.isEmpty && !clean2.isEmpty else {
-            return false
         }
 
         // Check if both strings use similar character sets (prevent cross-script matching)
@@ -1865,6 +2345,12 @@ class DatabaseManager: @unchecked Sendable {
 
         // Only allow substring matching if both are Latin or both are non-Latin
         if hasLatin1 != hasLatin2 {
+            return false
+        }
+
+        // Avoid merging distinct short titles (e.g. "I" vs "II", "Vol 1" vs "Vol 10")
+        let minLength = min(clean1.count, clean2.count)
+        guard minLength >= 5 else {
             return false
         }
 
@@ -2393,23 +2879,29 @@ class DatabaseManager: @unchecked Sendable {
             for playlist in playlists {
                 guard let playlistId = playlist.id else { continue }
 
-                // Get all items for this playlist
-                let items = try PlaylistItem.filter(Column("playlist_id") == playlistId).fetchAll(db)
+                // Get all items for this playlist in position order so the earliest
+                // occurrence is deterministically kept.
+                let items = try PlaylistItem
+                    .filter(Column("playlist_id") == playlistId)
+                    .order(Column("position"))
+                    .fetchAll(db)
 
-                // Group by track path (need to join with track table)
-                var seenPaths: Set<String> = [] // paths we've already seen
+                var seenStableIds: Set<String> = []
+                var seenPaths: Set<String> = []
                 var itemsToRemove: [PlaylistItem] = []
 
                 for item in items {
-                    // Get the track for this item
+                    if !seenStableIds.insert(item.trackStableId).inserted {
+                        itemsToRemove.append(item)
+                        print("⚠️ Playlist '\(playlist.title)': Found duplicate stableId '\(item.trackStableId)' at position \(item.position)")
+                        continue
+                    }
+
                     if let track = try Track.filter(Column("stable_id") == item.trackStableId).fetchOne(db) {
-                        if seenPaths.contains(track.path) {
-                            // Duplicate found - mark for removal
+                        let canonical = Self.canonicalPath(track.path)
+                        if !seenPaths.insert(canonical).inserted {
                             itemsToRemove.append(item)
                             print("⚠️ Playlist '\(playlist.title)': Found duplicate for '\(track.title)' at position \(item.position)")
-                        } else {
-                            // First occurrence - keep it
-                            seenPaths.insert(track.path)
                         }
                     }
                 }
@@ -2422,21 +2914,9 @@ class DatabaseManager: @unchecked Sendable {
                     totalRemoved += 1
                 }
 
-                if itemsToRemove.count > 0 {
+                if !itemsToRemove.isEmpty {
                     print("✅ Removed \(itemsToRemove.count) duplicate items from playlist '\(playlist.title)'")
-
-                    // Reorder remaining items to fill gaps
-                    let remainingItems = try PlaylistItem
-                        .filter(Column("playlist_id") == playlistId)
-                        .order(Column("position"))
-                        .fetchAll(db)
-
-                    for (index, item) in remainingItems.enumerated() {
-                        try db.execute(
-                            sql: "UPDATE playlist_item SET position = ? WHERE playlist_id = ? AND track_stable_id = ? AND position = ?",
-                            arguments: [index, playlistId, item.trackStableId, item.position]
-                        )
-                    }
+                    try self.compactPlaylistPositions(playlistId: playlistId, in: db)
                 }
             }
 
@@ -2465,6 +2945,13 @@ class DatabaseManager: @unchecked Sendable {
         }
 
         let deletedCount = try write { db in
+            let affectedPlaylistIds = try Int64.fetchAll(db, sql: """
+                SELECT DISTINCT playlist_id FROM playlist_item
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM track
+                    WHERE track.stable_id = playlist_item.track_stable_id
+                )
+                """)
             // One anti-join replaces one track lookup (and potentially one
             // delete) per playlist item.
             try db.execute(sql: """
@@ -2474,7 +2961,11 @@ class DatabaseManager: @unchecked Sendable {
                     WHERE track.stable_id = playlist_item.track_stable_id
                 )
                 """)
-            return db.changesCount
+            let count = db.changesCount
+            for playlistId in affectedPlaylistIds {
+                try self.compactPlaylistPositions(playlistId: playlistId, in: db)
+            }
+            return count
         }
 
         if deletedCount > 0 {
@@ -2492,10 +2983,18 @@ class DatabaseManager: @unchecked Sendable {
         print("🗃️ Database: Deleting track with stable ID - \(stableId)")
         defer { invalidateArtistDisplayNameCache() }
         let deletedCount = try write { db in
+            let affectedPlaylistIds = try Int64.fetchAll(
+                db,
+                sql: "SELECT DISTINCT playlist_id FROM playlist_item WHERE track_stable_id = ?",
+                arguments: [stableId]
+            )
             // Remove from playlist items first
             let playlistItemsDeleted = try PlaylistItem.filter(Column("track_stable_id") == stableId).deleteAll(db)
             if playlistItemsDeleted > 0 {
                 print("🗑️ Removed track from \(playlistItemsDeleted) playlist position(s)")
+                for playlistId in affectedPlaylistIds {
+                    try self.compactPlaylistPositions(playlistId: playlistId, in: db)
+                }
             }
 
             // Remove from favorites if it exists
@@ -2523,6 +3022,139 @@ class DatabaseManager: @unchecked Sendable {
 
         // Remove stored bookmark so the file won't be re-imported
         await removeExternalFileBookmark(for: stableId)
+    }
+
+    /// Deletes many tracks in a single SQLite write transaction + one orphan
+    /// cleanup pass, avoiding N× full-table scans on bulk deletions.
+    func deleteTracks(byStableIds stableIds: [String]) async throws {
+        let uniqueIds = Array(Set(stableIds))
+        guard !uniqueIds.isEmpty else { return }
+        await waitForExternalBookmarkMigration()
+        defer { invalidateArtistDisplayNameCache() }
+
+        try write { db in
+            var affectedPlaylistIds = Set<Int64>()
+            let chunkSize = 400
+            for start in stride(from: 0, to: uniqueIds.count, by: chunkSize) {
+                let chunk = Array(uniqueIds[start..<min(start + chunkSize, uniqueIds.count)])
+                let placeholders = Array(repeating: "?", count: chunk.count).joined(separator: ",")
+                let playlistIds = try Int64.fetchAll(
+                    db,
+                    sql: "SELECT DISTINCT playlist_id FROM playlist_item WHERE track_stable_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                affectedPlaylistIds.formUnion(playlistIds)
+                _ = try PlaylistItem.filter(chunk.contains(Column("track_stable_id"))).deleteAll(db)
+                _ = try Favorite.filter(chunk.contains(Column("track_stable_id"))).deleteAll(db)
+                try db.execute(
+                    sql: "DELETE FROM track_artist WHERE track_stable_id IN (\(placeholders))",
+                    arguments: StatementArguments(chunk)
+                )
+                _ = try Track.filter(chunk.contains(Column("stable_id"))).deleteAll(db)
+            }
+            for playlistId in affectedPlaylistIds {
+                try self.compactPlaylistPositions(playlistId: playlistId, in: db)
+            }
+        }
+
+        try cleanupOrphanedLibraryEntries()
+
+        for stableId in uniqueIds {
+            await removeExternalFileBookmark(for: stableId)
+        }
+    }
+
+    /// Resolves a representative artwork track and track count for every artist
+    /// across owned albums (`album.artist_id` ∪ `album_artist_link`) and
+    /// credited tracks (`track.artist_id` ∪ `track_artist`), preferring tracks
+    /// with artwork while falling back to any track on the album/artist so
+    /// offline artist avatars fall back to album covers consistently (#144).
+    func getRepresentativeArtworkTracksByArtist(
+        from tracks: [Track]
+    ) throws -> (artworkTrackByArtist: [Int64: Track], trackCountByArtist: [Int64: Int]) {
+        guard !tracks.isEmpty else { return ([:], [:]) }
+
+        var trackByStableId: [String: Track] = Dictionary(minimumCapacity: tracks.count)
+        var preferredTrackByAlbum: [Int64: Track] = [:]
+        var tracksByAlbum: [Int64: [Track]] = [:]
+
+        for track in tracks {
+            trackByStableId[track.stableId] = track
+            if let albumId = track.albumId {
+                tracksByAlbum[albumId, default: []].append(track)
+                if let existing = preferredTrackByAlbum[albumId] {
+                    if !existing.hasArtwork && track.hasArtwork {
+                        preferredTrackByAlbum[albumId] = track
+                    }
+                } else {
+                    preferredTrackByAlbum[albumId] = track
+                }
+            }
+        }
+
+        let (albumArtistPairs, trackArtistPairs): ([(Int64, Int64)], [(String, Int64)]) = try read { db in
+            let albums = try Row.fetchAll(db, sql: """
+                SELECT id AS album_id, artist_id FROM album WHERE artist_id IS NOT NULL
+                UNION
+                SELECT album_id, artist_id FROM album_artist_link
+            """).compactMap { row -> (Int64, Int64)? in
+                guard let albumId: Int64 = row["album_id"],
+                      let artistId: Int64 = row["artist_id"] else { return nil }
+                return (albumId, artistId)
+            }
+
+            let trackArtists = try Row.fetchAll(db, sql: """
+                SELECT track_stable_id, artist_id FROM track_artist
+            """).compactMap { row -> (String, Int64)? in
+                guard let stableId: String = row["track_stable_id"],
+                      let artistId: Int64 = row["artist_id"] else { return nil }
+                return (stableId, artistId)
+            }
+
+            return (albums, trackArtists)
+        }
+
+        var artworkByArtist: [Int64: Track] = [:]
+        var trackIdsByArtist: [Int64: Set<String>] = [:]
+
+        func consider(_ track: Track, for artistId: Int64) {
+            if let existing = artworkByArtist[artistId] {
+                if !existing.hasArtwork && track.hasArtwork {
+                    artworkByArtist[artistId] = track
+                }
+            } else {
+                artworkByArtist[artistId] = track
+            }
+        }
+
+        // 1. Owned albums (album.artist_id + album_artist_link)
+        for (albumId, artistId) in albumArtistPairs {
+            if let repTrack = preferredTrackByAlbum[albumId] {
+                consider(repTrack, for: artistId)
+            }
+            if let albumTracks = tracksByAlbum[albumId] {
+                for t in albumTracks {
+                    trackIdsByArtist[artistId, default: []].insert(t.stableId)
+                }
+            }
+        }
+
+        // 2. Direct track.artist_id
+        for track in tracks {
+            guard let artistId = track.artistId else { continue }
+            consider(track, for: artistId)
+            trackIdsByArtist[artistId, default: []].insert(track.stableId)
+        }
+
+        // 3. Multi-artist track_artist links
+        for (stableId, artistId) in trackArtistPairs {
+            guard let track = trackByStableId[stableId] else { continue }
+            consider(track, for: artistId)
+            trackIdsByArtist[artistId, default: []].insert(stableId)
+        }
+
+        let counts = trackIdsByArtist.mapValues(\.count)
+        return (artworkByArtist, counts)
     }
 
     private func removeExternalFileBookmark(for stableId: String) async {
@@ -2713,7 +3345,19 @@ class DatabaseManager: @unchecked Sendable {
                 WHERE album_id NOT IN (SELECT id FROM album)
             """)
 
-            // Delete artists that have no tracks referencing them
+            // Ensure every surviving album's primary artist_id is represented
+            // in album_artist_link so album artists never lose their link.
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO album_artist_link (album_id, artist_id, position)
+                SELECT id, artist_id, 0
+                FROM album
+                WHERE artist_id IS NOT NULL
+            """)
+
+            // Delete artists that nothing references. Crucially include
+            // album.artist_id so ON DELETE CASCADE on album(artist_id) can
+            // NEVER silently cascade-delete albums whose tracks still exist
+            // (issue #144).
             try db.execute(sql: """
                 DELETE FROM artist
                 WHERE id NOT IN (
@@ -2726,6 +3370,10 @@ class DatabaseManager: @unchecked Sendable {
                     UNION
                     SELECT DISTINCT artist_id
                     FROM album_artist_link
+                    UNION
+                    SELECT DISTINCT artist_id
+                    FROM album
+                    WHERE artist_id IS NOT NULL
                 )
             """)
         }
@@ -2997,14 +3645,15 @@ class DatabaseManager: @unchecked Sendable {
             // Insert at the destination position
             mutableItems.insert(movedItem, at: destinationIndex)
 
-            // Two-phase update to avoid UNIQUE constraint violations:
-            // Phase 1: Shift all positions by +10000 (temporary offset)
+            // Two-phase update using temporary negative positions so
+            // PRIMARY KEY (playlist_id, position) never collides regardless of
+            // how large existing positions have grown.
             print("🔄 Phase 1: Shifting positions to avoid conflicts")
             for (index, item) in mutableItems.enumerated() {
                 _ = try PlaylistItem
                     .filter(Column("playlist_id") == playlistId &&
                            Column("track_stable_id") == item.trackStableId)
-                    .updateAll(db, Column("position").set(to: index + 10000))
+                    .updateAll(db, Column("position").set(to: -(index + 1)))
             }
 
             // Phase 2: Set final positions
@@ -3038,7 +3687,9 @@ class DatabaseManager: @unchecked Sendable {
                 .filter(Column("playlist_id") == playlistId)
                 .deleteAll(db)
 
-            for (index, trackId) in trackStableIds.enumerated() {
+            var seen = Set<String>()
+            let uniqueTrackIds = trackStableIds.filter { seen.insert($0).inserted }
+            for (index, trackId) in uniqueTrackIds.enumerated() {
                 let item = PlaylistItem(playlistId: playlistId, position: index, trackStableId: trackId)
                 try item.insert(db)
             }

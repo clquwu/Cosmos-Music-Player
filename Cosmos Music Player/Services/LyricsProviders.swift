@@ -189,25 +189,26 @@ enum TTMLParser {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        if trimmed.hasSuffix("ms"), let value = Double(trimmed.dropLast(2)) {
+        if trimmed.hasSuffix("ms"), let value = Double(trimmed.dropLast(2)), value.isFinite {
             return max(0, value / 1000.0)
         }
-        if trimmed.hasSuffix("s"), let value = Double(trimmed.dropLast(1)) {
+        if trimmed.hasSuffix("s"), let value = Double(trimmed.dropLast(1)), value.isFinite {
             return max(0, value)
         }
 
         let parts = trimmed.split(separator: ":")
         switch parts.count {
         case 1:
-            guard let seconds = Double(parts[0]) else { return nil }
+            guard let seconds = Double(parts[0]), seconds.isFinite else { return nil }
             return max(0, seconds)
         case 2:
-            guard let minutes = Double(parts[0]), let seconds = Double(parts[1]) else { return nil }
+            guard let minutes = Double(parts[0]), minutes.isFinite,
+                  let seconds = Double(parts[1]), seconds.isFinite else { return nil }
             return max(0, minutes * 60 + seconds)
         case 3:
-            guard let hours = Double(parts[0]),
-                  let minutes = Double(parts[1]),
-                  let seconds = Double(parts[2]) else { return nil }
+            guard let hours = Double(parts[0]), hours.isFinite,
+                  let minutes = Double(parts[1]), minutes.isFinite,
+                  let seconds = Double(parts[2]), seconds.isFinite else { return nil }
             return max(0, hours * 3600 + minutes * 60 + seconds)
         default:
             return nil

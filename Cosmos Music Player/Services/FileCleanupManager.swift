@@ -219,10 +219,142 @@ class FileCleanupManager: ObservableObject {
     
     private init() {}
 
+    /// Deletes one or more tracks from the library, optionally deleting their
+    /// backing files from disk / iCloud Drive / Linked Folders / External
+    /// Bookmarks. Stops or advances playback if a deleted track is active,
+    /// batches SQLite removal + orphan cleanup, and falls back to exclusion if
+    /// an actual disk deletion is rejected by the OS/provider so removed songs
+    /// never silently resurrect.
+    func deleteTracks(_ tracks: [Track], deleteFilesFromDisk: Bool) async throws {
+        guard !tracks.isEmpty else { return }
+
+        let deletedIds = Set(tracks.map(\.stableId))
+        PlayerEngine.shared.removeDeletedTracksFromQueue(deletedIds)
+
+        if deleteFilesFromDisk {
+            var failedDiskDeleteTracks: [Track] = []
+            for track in tracks {
+                let removed = await removeBackingFileFromDisk(for: track)
+                if !removed {
+                    failedDiskDeleteTracks.append(track)
+                }
+            }
+            // If the OS/provider refused file deletion (e.g. read-only external
+            // volume), record exclusions so the track doesn't resurrect next scan.
+            if !failedDiskDeleteTracks.isEmpty {
+                DeleteSettings.addExcludedTracks(failedDiskDeleteTracks)
+            }
+        } else {
+            DeleteSettings.addExcludedTracks(tracks)
+        }
+
+        try await databaseManager.deleteTracks(byStableIds: Array(deletedIds))
+        for stableId in deletedIds {
+            await deleteArtworkCache(for: stableId)
+        }
+        RemovalConfirmationGuard.forget(Array(deletedIds))
+        AppCoordinator.shared.syncLibraryMetadataAfterChange()
+        NotificationCenter.default.post(name: NSNotification.Name("LibraryNeedsRefresh"), object: nil)
+    }
+
+    /// Removes the backing audio file for a track, handling relocated local
+    /// `Documents/` paths, linked folders (security scope), external bookmarks
+    /// (security scope), and iCloud Drive files (coordinated delete + evicted
+    /// `.filename.icloud` placeholders). Returns `true` if the file was deleted
+    /// or was already absent on disk.
+    private func removeBackingFileFromDisk(for track: Track) async -> Bool {
+        let fm = FileManager.default
+        let resolvedLocalURL = DatabaseManager.localFileURL(forStoredPath: track.path)
+        let iCloudRoot = stateManager.getMusicFolderURL()
+        let isICloudFile = iCloudRoot.map { isURL(resolvedLocalURL, inside: $0) } ?? false
+
+        // 1. External security-scoped bookmark (if present)
+        if let bookmarkData = try? await ExternalBookmarkStore.shared.bookmarkData(for: track.stableId) {
+            var isStale = false
+            if let bookmarkedURL = try? URL(
+                resolvingBookmarkData: bookmarkData,
+                options: .withoutUI,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                let accessed = bookmarkedURL.startAccessingSecurityScopedResource()
+                defer { if accessed { bookmarkedURL.stopAccessingSecurityScopedResource() } }
+                if await deleteFileAtURL(bookmarkedURL, coordinated: true) {
+                    return true
+                }
+            }
+        }
+
+        // 2. Linked folder security-scoped access (ensureAccess already called by localFileURL)
+        if isICloudFile {
+            // Check both materialized file and evicted `.filename.icloud` placeholder
+            let placeholderURL = stateManager.placeholderURL(for: resolvedLocalURL)
+            let targetURL: URL
+            if fm.fileExists(atPath: resolvedLocalURL.path) {
+                targetURL = resolvedLocalURL
+            } else if fm.fileExists(atPath: placeholderURL.path) {
+                targetURL = placeholderURL
+            } else {
+                return true // Already absent
+            }
+            return await deleteFileAtURL(targetURL, coordinated: true)
+        }
+
+        if fm.fileExists(atPath: resolvedLocalURL.path) {
+            return await deleteFileAtURL(resolvedLocalURL, coordinated: false)
+        }
+
+        // Also check `.filename.icloud` inside linked iCloud Drive folders
+        let linkedPlaceholder = stateManager.placeholderURL(for: resolvedLocalURL)
+        if fm.fileExists(atPath: linkedPlaceholder.path) {
+            return await deleteFileAtURL(linkedPlaceholder, coordinated: true)
+        }
+
+        // Already absent on disk
+        return true
+    }
+
+    private func deleteFileAtURL(_ url: URL, coordinated: Bool) async -> Bool {
+        await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            if coordinated {
+                var coordinatorError: NSError?
+                var removeError: Error?
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                coordinator.coordinate(writingItemAt: url, options: .forDeleting, error: &coordinatorError) { deleteURL in
+                    do {
+                        try fm.removeItem(at: deleteURL)
+                    } catch {
+                        removeError = error
+                    }
+                }
+                if let err = coordinatorError ?? removeError {
+                    print("⚠️ Coordinated delete failed for \(url.lastPathComponent): \(err.localizedDescription)")
+                    // Fallback to direct removeItem in case coordination fails on a local provider
+                    do {
+                        try fm.removeItem(at: url)
+                        return true
+                    } catch {
+                        return !fm.fileExists(atPath: url.path)
+                    }
+                }
+                return true
+            } else {
+                do {
+                    try fm.removeItem(at: url)
+                    return true
+                } catch {
+                    print("⚠️ Could not remove file from disk (\(url.lastPathComponent)): \(error.localizedDescription)")
+                    return !fm.fileExists(atPath: url.path)
+                }
+            }
+        }.value
+    }
+
     /// Reconciles only roots that the indexer successfully enumerated during
     /// this scan. This avoids treating an iCloud/authentication failure as an
     /// empty library while still removing files that were genuinely deleted.
-    func reconcileMissingFiles(in successfullyScannedRoots: [URL]) async {
+    func reconcileMissingFiles(in successfullyScannedRoots: [URL], isManualSync: Bool = false) async {
         let roots = successfullyScannedRoots.map(\.standardizedFileURL)
         guard !roots.isEmpty else { return }
 
@@ -241,6 +373,9 @@ class FileCleanupManager: ObservableObject {
                 // Still recorded: this is how the guard sees earlier absences
                 // reappear, i.e. that the container is converging.
                 _ = RemovalConfirmationGuard.confirmedRemovals(among: [])
+                if isManualSync {
+                    try? databaseManager.cleanupOrphanedLibraryEntries()
+                }
                 print("🧹 Scan reconciliation found no deleted files")
                 return
             }
@@ -260,20 +395,72 @@ class FileCleanupManager: ObservableObject {
                 RemovalConfirmationGuard.forget(unconfirmedTracks.map(\.stableId))
                 print("🧹 🛡️ Preserving \(unconfirmedTracks.count) track(s) whose parent directory is unavailable or placeholder exists")
             }
-            guard !missingTracks.isEmpty else { return }
+            guard !missingTracks.isEmpty else {
+                if isManualSync {
+                    try? databaseManager.cleanupOrphanedLibraryEntries()
+                }
+                return
+            }
 
             // Every absence set has to be confirmed by a later pass before any
-            // relationship data is destroyed. Count/fraction thresholds cannot
-            // distinguish a real deletion from partially published iCloud data.
-            // Linked folders get their own version of the mass rule (and an
-            // iCloud placeholder check): the app container's does not see them.
+            // relationship data is destroyed during automatic background scans.
+            // However, for local app-Documents files (where iCloud eviction
+            // races cannot occur) and for explicit user-triggered Manual Sync
+            // where the root is readable and iCloud is not listing the files,
+            // confirm deletions immediately so Files-app deletions clean up
+            // album metadata right away (issue #144).
+            let localDocumentsRoot = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.standardizedFileURL
             let (settledTracks, heldLinkedIds) = await withholdingUnsettledLinkedFolderAbsence(
                 missingTracks,
-                absentTracks: absentTracks
+                absentTracks: absentTracks,
+                isManualSync: isManualSync
             )
             let (unlistedTracks, iCloudListedIds) = withholdingICloudListedTracks(settledTracks)
-            let judgedTracks = withholdingMassICloudAbsence(unlistedTracks)
-            let confirmedIds = RemovalConfirmationGuard.confirmedRemovals(among: judgedTracks)
+            let judgedTracks = withholdingMassICloudAbsence(unlistedTracks, isManualSync: isManualSync)
+
+            let immediatelyConfirmedIds: Set<String>
+            if isManualSync {
+                immediatelyConfirmedIds = Set(
+                    judgedTracks.compactMap { track -> String? in
+                        let trackURL = URL(fileURLWithPath: track.path).standardizedFileURL
+                        if let localDocumentsRoot, isURL(trackURL, inside: localDocumentsRoot) {
+                            return track.stableId
+                        }
+                        if let folder = LinkedFolderStore.shared.folder(containing: track.path) {
+                            let folderURL = URL(fileURLWithPath: folder.path)
+                            let values = try? folderURL.resourceValues(forKeys: [.isUbiquitousItemKey])
+                            if !folder.path.contains("/Mobile Documents/")
+                                && values?.isUbiquitousItem != true
+                                && FileManager.default.isReadableFile(atPath: folder.path) {
+                                return track.stableId
+                            }
+                            return nil
+                        }
+                        // For iCloud Drive tracks, only bypass the 15-minute
+                        // guard on manual sync when iCloud's metadata query has
+                        // finished gathering and explicitly reports the file is
+                        // NOT listed (`false`, never `nil`).
+                        if ICloudDeletionMonitor.shared.isListedByICloud(track.path) == false {
+                            return track.stableId
+                        }
+                        return nil
+                    }
+                )
+            } else if let localDocumentsRoot {
+                immediatelyConfirmedIds = Set(
+                    judgedTracks
+                        .filter { isURL(URL(fileURLWithPath: $0.path).standardizedFileURL, inside: localDocumentsRoot) }
+                        .map(\.stableId)
+                )
+            } else {
+                immediatelyConfirmedIds = []
+            }
+
+            let guardedCandidates = judgedTracks.filter { !immediatelyConfirmedIds.contains($0.stableId) }
+            let guardConfirmedIds = guardedCandidates.isEmpty
+                ? Set<String>()
+                : RemovalConfirmationGuard.confirmedRemovals(among: guardedCandidates)
+            let confirmedIds = immediatelyConfirmedIds.union(guardConfirmedIds)
             let confirmedTracks = judgedTracks.filter { confirmedIds.contains($0.stableId) }
             // Withheld rows used to wait for another scan 15 min - 36 h later,
             // which daily/weekly/manual scan settings rarely produce: the
@@ -301,7 +488,12 @@ class FileCleanupManager: ObservableObject {
             for (folderId, stableIds) in linkedWithheld {
                 scheduleLinkedFolderRecheck(folderId: folderId, stableIds: stableIds)
             }
-            guard !confirmedTracks.isEmpty else { return }
+            guard !confirmedTracks.isEmpty else {
+                if isManualSync {
+                    try? databaseManager.cleanupOrphanedLibraryEntries()
+                }
+                return
+            }
 
             print("🧹 Scan reconciliation removing \(confirmedTracks.count) deleted track(s)")
             var removedIds: [String] = []
@@ -341,6 +533,7 @@ class FileCleanupManager: ObservableObject {
                 }
             }
             RemovalConfirmationGuard.forget(removedIds)
+            try? databaseManager.cleanupOrphanedLibraryEntries()
 
             if removedIds.isEmpty {
                 NotificationCenter.default.post(
@@ -675,13 +868,25 @@ class FileCleanupManager: ObservableObject {
         return (kept, listedIds)
     }
 
-    private func withholdingMassICloudAbsence(_ tracks: [Track]) -> [Track] {
+    private func withholdingMassICloudAbsence(_ tracks: [Track], isManualSync: Bool = false) -> [Track] {
         guard let iCloudRoot = stateManager.getMusicFolderURL() else { return tracks }
         let iCloudAbsent = tracks.filter { isURL(URL(fileURLWithPath: $0.path), inside: iCloudRoot) }
         guard iCloudAbsent.count > 1,
               let total = try? databaseManager.countTracks(underPath: iCloudRoot.path),
               iCloudAbsent.count * 2 > total else {
             return tracks
+        }
+        // On explicit manual sync, if iCloud's metadata query has already
+        // finished gathering (`isListedByICloud(...) == false` rather than
+        // `nil`), trust that the user intentionally deleted an album even when
+        // it represents >50% of a small library (#144).
+        if isManualSync {
+            let confirmedUnlisted = iCloudAbsent.allSatisfy {
+                ICloudDeletionMonitor.shared.isListedByICloud($0.path) == false
+            }
+            if confirmedUnlisted && iCloudAbsent.count < total {
+                return tracks
+            }
         }
         let removalEvents = ICloudDeletionMonitor.shared.trustedRemovalEventPaths()
         let heldTracks = iCloudAbsent.filter { !removalEvents.contains(DatabaseManager.canonicalPath($0.path)) }
@@ -708,14 +913,34 @@ class FileCleanupManager: ObservableObject {
     /// - Returns: the rows still to judge, and the stable IDs held.
     private func withholdingUnsettledLinkedFolderAbsence(
         _ tracks: [Track],
-        absentTracks: [Track]
+        absentTracks: [Track],
+        isManualSync: Bool = false
     ) async -> (kept: [Track], held: Set<String>) {
         guard !LinkedFolderStore.shared.folders.isEmpty else { return (tracks, []) }
         // A row count per folder and a stat plus resource-value reads per
         // ancestor of every missing song.
-        return await Task.detached(priority: .utility) {
+        let (kept, held) = await Task.detached(priority: .utility) {
             Self.unsettledLinkedFolderAbsence(tracks, absentTracks: absentTracks)
         }.value
+
+        // On explicit manual sync, if a linked folder is strictly local (not
+        // ubiquitous / not syncing) and readable, allow removing deleted
+        // albums even when they exceed 50% of a small linked folder (#144).
+        guard isManualSync, !held.isEmpty else { return (kept, held) }
+        var releasedIds: Set<String> = []
+        for track in tracks where held.contains(track.stableId) {
+            guard let folder = LinkedFolderStore.shared.folder(containing: track.path) else { continue }
+            guard !folder.path.contains("/Mobile Documents/") else { continue }
+            let folderURL = URL(fileURLWithPath: folder.path)
+            let values = try? folderURL.resourceValues(forKeys: [.isUbiquitousItemKey])
+            if values?.isUbiquitousItem != true && FileManager.default.isReadableFile(atPath: folder.path) {
+                releasedIds.insert(track.stableId)
+            }
+        }
+        guard !releasedIds.isEmpty else { return (kept, held) }
+        let finalHeld = held.subtracting(releasedIds)
+        let finalKept = tracks.filter { !finalHeld.contains($0.stableId) }
+        return (finalKept, finalHeld)
     }
 
     nonisolated private static func unsettledLinkedFolderAbsence(
@@ -1305,11 +1530,27 @@ class FileCleanupManager: ObservableObject {
                 return .accessible
             }
 
+            // If the resolved path's parent directory is readable and no
+            // `.icloud` placeholder exists, the user genuinely deleted the file
+            // via the Files app (#144).
+            let accessed = resolvedURL.startAccessingSecurityScopedResource()
+            defer { if accessed { resolvedURL.stopAccessingSecurityScopedResource() } }
+            if databaseManager.isPathConfirmedMissing(resolvedURL.path) {
+                print("🧹     Bookmarked file confirmed missing in readable parent: \(resolvedURL.lastPathComponent)")
+                return .confirmedMissing
+            }
+
             return .temporarilyUnavailable
         } catch {
             print("🧹     Failed to resolve document picker bookmark: \(error)")
-            // Resolution and bookmark-store failures are also not proof that
-            // the user deleted the provider-backed file.
+            if let cocoaError = error as? CocoaError,
+               cocoaError.code == .fileReadNoSuchFile,
+               databaseManager.isPathConfirmedMissing(fileURL.path) {
+                print("🧹     Bookmark reported no-such-file in readable local parent: \(fileURL.lastPathComponent)")
+                return .confirmedMissing
+            }
+            // Resolution and bookmark-store failures are otherwise not proof
+            // that the user deleted the provider-backed file.
             return .temporarilyUnavailable
         }
     }

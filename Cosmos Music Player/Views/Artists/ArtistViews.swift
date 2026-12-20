@@ -75,13 +75,19 @@ struct ArtistsScreen: View {
             loadArtists()
         }
         .task(id: TrackSearchIndex.identity(for: allTracks)) {
-            var index: [Int64: Track] = [:]
-            for track in allTracks where track.hasArtwork {
-                if let artistId = track.artistId, index[artistId] == nil {
-                    index[artistId] = track
+            loadArtists()
+            if let resolved = try? appCoordinator.databaseManager.getRepresentativeArtworkTracksByArtist(from: allTracks) {
+                artworkTrackByArtist = resolved.artworkTrackByArtist
+            } else {
+                var index: [Int64: Track] = [:]
+                for track in allTracks {
+                    guard let artistId = track.artistId else { continue }
+                    if index[artistId] == nil || (!(index[artistId]?.hasArtwork ?? false) && track.hasArtwork) {
+                        index[artistId] = track
+                    }
                 }
+                artworkTrackByArtist = index
             }
-            artworkTrackByArtist = index
         }
         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("LibraryNeedsRefresh"))) { _ in
             loadArtists()
@@ -573,12 +579,15 @@ struct ArtistDetailScreen: View {
         artistAlbums = (try? appCoordinator.databaseManager.getAlbumsByArtistId(artistId)) ?? []
 
         // Album covers come from the album's own songs, which on a
-        // compilation need not be by this artist.
+        // compilation need not be by this artist. Prefer tracks with artwork.
         var index: [Int64: Track] = [:]
         for album in artistAlbums {
             guard let albumId = album.id else { continue }
-            if let track = loadedTracks.first(where: { $0.albumId == albumId })
-                ?? (try? appCoordinator.databaseManager.getTracksByAlbumId(albumId))?.first {
+            let albumLoaded = loadedTracks.filter { $0.albumId == albumId }
+            if let track = albumLoaded.first(where: \.hasArtwork) ?? albumLoaded.first {
+                index[albumId] = track
+            } else if let dbTracks = try? appCoordinator.databaseManager.getTracksByAlbumId(albumId),
+                      let track = dbTracks.first(where: \.hasArtwork) ?? dbTracks.first {
                 index[albumId] = track
             }
         }

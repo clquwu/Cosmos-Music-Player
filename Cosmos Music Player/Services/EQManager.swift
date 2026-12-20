@@ -264,12 +264,18 @@ class EQManager: ObservableObject {
         return min(max(value, ReverbPreset.wetDryMixRange.lowerBound), ReverbPreset.wetDryMixRange.upperBound)
     }
 
-    /// `AVAudioUnitReverb` (AUReverb2) supports mono and stereo inputs only.
-    /// Multi-channel (>2ch) tracks bypass the reverb node to avoid graph connection exceptions.
+    /// `AVAudioUnitReverb` (AUReverb2) supports mono and stereo standard Float32 inputs only.
+    /// Multi-channel (>2ch) or non-standard tracks bypass the reverb node to avoid graph connection exceptions.
     nonisolated static func formatSupportsReverb(_ format: AVAudioFormat?) -> Bool {
         guard let format else { return true }
-        return format.channelCount == 1 || format.channelCount == 2
+        return format.commonFormat == .pcmFormatFloat32
+            && !format.isInterleaved
+            && format.sampleRate.isFinite
+            && format.sampleRate > 0
+            && (format.channelCount == 1 || format.channelCount == 2)
     }
+
+    private var reverbIsWiredInGraph = false
 
     /// Output format to use when connecting `AVAudioUnitReverb` downstream.
     /// Mono inputs expand to stereo through AUReverb2 so downstream connections stay stereo.
@@ -288,6 +294,7 @@ class EQManager: ObservableObject {
         eqGraphInputNode = nil
         eqGraphOutputNode = nil
         eqGraphFormat = nil
+        reverbIsWiredInGraph = false
         if engine == nil {
             eqNode = nil
             reverbNode = nil
@@ -324,8 +331,14 @@ class EQManager: ObservableObject {
     /// 16-band node; it is still averaged down to 16, which is the iOS limit
     /// rather than a bug.
     var nativeEQNodeNeedsRebuild: Bool {
-        guard let eqNode, !eqFrequencies.isEmpty else { return false }
-        return desiredBandCount > eqNode.bands.count
+        guard let eqNode else { return false }
+        if !eqFrequencies.isEmpty && desiredBandCount > eqNode.bands.count {
+            return true
+        }
+        if reverbEnabled && !reverbIsWiredInGraph && eqGraphInputNode != nil && Self.formatSupportsReverb(eqGraphFormat) {
+            return true
+        }
+        return false
     }
 
     /// Swaps in a node sized for the current preset and restores its place in
@@ -459,15 +472,21 @@ class EQManager: ObservableObject {
         print("✅ Reverb node created (enabled=\(reverbEnabled), preset=\(reverbPreset.rawValue), wetDryMix=\(reverbWetDryMix)%)")
     }
 
-    func insertEQIntoAudioGraph(between inputNode: AVAudioNode, and outputNode: AVAudioNode, format: AVAudioFormat?) {
+    func insertEQIntoAudioGraph(
+        between inputNode: AVAudioNode,
+        and outputNode: AVAudioNode,
+        format: AVAudioFormat?,
+        includeReverb: Bool = true
+    ) {
         guard let audioEngine = audioEngine, let eqNode = eqNode else { return }
 
-        // Remembered so a band-count rebuild can put the replacement node back
-        // in the same place without PlayerEngine having to describe the graph
-        // again.
+        // Remembered so a band-count or reverb rebuild can put the replacement
+        // node back in the same place without PlayerEngine having to describe
+        // the graph again.
         eqGraphInputNode = inputNode
         eqGraphOutputNode = outputNode
         eqGraphFormat = format
+        reverbIsWiredInGraph = false
 
         // Disconnect existing connections cleanly before rebuilding the chain.
         audioEngine.disconnectNodeInput(outputNode)
@@ -478,19 +497,53 @@ class EQManager: ObservableObject {
             audioEngine.disconnectNodeOutput(reverbNode)
         }
 
-        // Connect: input -> EQ
-        audioEngine.connect(inputNode, to: eqNode, format: format)
+        // Normalize 1ch/2ch standard Float32 format so non-standard channel
+        // layouts on Hi-Res FLAC/ALAC files don't trip AudioUnit format checks.
+        let connectionFormat: AVAudioFormat?
+        if let format,
+           format.commonFormat == .pcmFormatFloat32,
+           !format.isInterleaved,
+           (format.channelCount == 1 || format.channelCount == 2),
+           format.channelLayout != nil {
+            connectionFormat = AVAudioFormat(
+                standardFormatWithSampleRate: format.sampleRate,
+                channels: format.channelCount
+            ) ?? format
+        } else {
+            connectionFormat = format
+        }
 
-        // Connect: EQ -> Reverb -> output when supported, falling back to EQ -> output
-        if let reverbNode,
+        // Connect: input -> EQ (wrapped in ObjCExceptionCatcher so a format
+        // rejection never aborts the process)
+        do {
+            try ObjCExceptionCatcher.tryCatch {
+                audioEngine.connect(inputNode, to: eqNode, format: connectionFormat)
+            }
+        } catch {
+            print("⚠️ EQ input connection failed (\(error.localizedDescription)) - bypassing EQ directly to output")
+            try? ObjCExceptionCatcher.tryCatch {
+                audioEngine.disconnectNodeInput(eqNode)
+                audioEngine.disconnectNodeOutput(inputNode)
+                audioEngine.connect(inputNode, to: outputNode, format: format)
+            }
+            return
+        }
+
+        // Only wire AUReverb2 into the graph when Reverb is actually enabled.
+        // Leaving AUReverb2 permanently wired into 96 kHz / 192 kHz Hi-Res
+        // FLAC/ALAC graphs caused AudioUnitInitialize failures on iOS (#145).
+        if reverbEnabled,
+           includeReverb,
+           let reverbNode,
            audioEngine.attachedNodes.contains(reverbNode),
-           Self.formatSupportsReverb(format) {
-            let reverbOutFormat = Self.reverbOutputFormat(for: format)
+           Self.formatSupportsReverb(connectionFormat) {
+            let reverbOutFormat = Self.reverbOutputFormat(for: connectionFormat)
             do {
                 try ObjCExceptionCatcher.tryCatch {
-                    audioEngine.connect(eqNode, to: reverbNode, format: format)
+                    audioEngine.connect(eqNode, to: reverbNode, format: connectionFormat)
                     audioEngine.connect(reverbNode, to: outputNode, format: reverbOutFormat)
                 }
+                reverbIsWiredInGraph = true
                 print("✅ EQ + Reverb nodes inserted between \(inputNode) and \(outputNode)")
                 return
             } catch {
@@ -504,9 +557,22 @@ class EQManager: ObservableObject {
             }
         }
 
-        // Fallback / multi-channel path: input -> EQ -> output
-        audioEngine.connect(eqNode, to: outputNode, format: format)
-        print("✅ EQ node inserted between \(inputNode) and \(outputNode)")
+        // Standard / fallback path: input -> EQ -> output
+        do {
+            try ObjCExceptionCatcher.tryCatch {
+                audioEngine.connect(eqNode, to: outputNode, format: connectionFormat)
+            }
+            print("✅ EQ node inserted between \(inputNode) and \(outputNode)")
+        } catch {
+            print("⚠️ EQ output connection failed (\(error.localizedDescription)) - bypassing EQ directly to output")
+            try? ObjCExceptionCatcher.tryCatch {
+                audioEngine.disconnectNodeInput(eqNode)
+                audioEngine.disconnectNodeOutput(eqNode)
+                audioEngine.disconnectNodeOutput(inputNode)
+                audioEngine.disconnectNodeInput(outputNode)
+                audioEngine.connect(inputNode, to: outputNode, format: format)
+            }
+        }
     }
 
     // Expose this for PlayerEngine to use when reconfiguring
@@ -687,6 +753,9 @@ class EQManager: ObservableObject {
         }
 
         SFBAudioEngineManager.shared.updateReverbSettings()
+        if reverbEnabled && !reverbIsWiredInGraph && audioEngine != nil && eqNode != nil && eqGraphInputNode != nil {
+            onNativeEQGraphRebuildNeeded?()
+        }
         print("🎛️ Reverb updated: enabled=\(reverbEnabled), preset=\(reverbPreset.rawValue), wetDryMix=\(reverbWetDryMix.rounded(toPlaces: 1))%")
     }
 
@@ -694,6 +763,13 @@ class EQManager: ObservableObject {
     func resetReverbTail() {
         reverbNode?.reset()
         SFBAudioEngineManager.shared.resetReverbTail()
+    }
+
+    /// Resets EQ IIR filter state and reverb delay lines before resuming from
+    /// pause so stale pre-pause samples don't cause an audible click/pop (#153).
+    func resetNativeEffects() {
+        eqNode?.reset()
+        reverbNode?.reset()
     }
 
     /// Resets reverb preset and wet/dry mix back to defaults.
@@ -757,13 +833,16 @@ class EQManager: ObservableObject {
         )
 
         let savedPreset = try await databaseManager.saveEQPreset(preset)
+        guard let savedPresetId = savedPreset.id else {
+            throw EQError.presetNotFound
+        }
 
         // Create bands for the preset
         let bandCount = min(frequencies.count, gains.count)
         let bandwidthValues = bandwidths ?? Array(repeating: 1.0, count: bandCount)
         for index in 0..<bandCount {
             let band = EQBand(
-                presetId: savedPreset.id!,
+                presetId: savedPresetId,
                 frequency: frequencies[index],
                 gain: gains[index],
                 bandwidth: index < bandwidthValues.count ? max(0.05, min(5.0, bandwidthValues[index])) : 1.0,
@@ -796,6 +875,9 @@ class EQManager: ObservableObject {
     }
 
     func updatePresetBands(_ preset: EQPreset, frequencies: [Double], gains: [Double], bandwidths: [Double]) async throws {
+        guard let presetId = preset.id else {
+            throw EQError.presetNotFound
+        }
         let currentTime = Int64(Date().timeIntervalSince1970)
 
         try await databaseManager.write { db in
@@ -805,13 +887,13 @@ class EQManager: ObservableObject {
             try updatedPreset.update(db)
 
             // Delete existing bands for this preset
-            try db.execute(sql: "DELETE FROM eq_band WHERE preset_id = ?", arguments: [preset.id!])
+            try db.execute(sql: "DELETE FROM eq_band WHERE preset_id = ?", arguments: [presetId])
 
             // Insert new bands
             let bandCount = min(min(frequencies.count, gains.count), bandwidths.count)
             for index in 0..<bandCount {
                 var band = EQBand(
-                    presetId: preset.id!,
+                    presetId: presetId,
                     frequency: frequencies[index],
                     gain: gains[index],
                     bandwidth: max(0.05, min(5.0, bandwidths[index])),
