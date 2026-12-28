@@ -66,7 +66,7 @@ A premium audiophile music player for iOS supporting FLAC, MP3, WAV, M4A, AAC, O
 - "Dis Siri, joue [nom de chanson] sur Cosmos"
 
 ### 🌍 Internationalization
-- **Multi-Language Support**: English, French, Russian, and Simplified Chinese translations
+- **Multi-Language Support**: English, French, Russian, Simplified Chinese, and Korean translations
 - **Localized Interface**: Complete UI translation system
 - **Cultural Adaptation**: Proper pluralization and date formatting
 - **Easy Extension**: Modular system for adding new languages
@@ -277,6 +277,7 @@ The app automatically uses your device's language setting. Currently supported:
 - French (`fr`)
 - Russian (`ru`)
 - Simplified Chinese (`zh-Hans`)
+- Korean (`ko`)
 
 ## Dependencies 📦
 
@@ -333,7 +334,8 @@ Cosmos Music Player/
     ├── en.lproj/
     ├── fr.lproj/
     ├── ru.lproj/
-    └── zh-Hans.lproj/
+    ├── zh-Hans.lproj/
+    └── ko.lproj/
 
 PlayerWidget/           # Home Screen / Lock Screen widget extension
 Share/                  # Share extension for importing audio

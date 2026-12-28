@@ -1,0 +1,56 @@
+/*
+  AppShortcuts.strings (Korean)
+  Cosmos Music Player
+
+  CosmosAppShortcuts.swift에 선언된 App Shortcut용 Siri 호출 문구입니다.
+  키는 영어 문구와 정확히 일치해야 하며, ${applicationName}은 앱 이름 자리표시자입니다.
+*/
+
+"Resume playback in ${applicationName}" = "${applicationName}에서 재생 재개";
+"Resume my music in ${applicationName}" = "${applicationName}에서 내 음악 이어서 재생";
+"Continue playing in ${applicationName}" = "${applicationName}에서 이어서 재생";
+
+"Like this song in ${applicationName}" = "${applicationName}에서 이 노래를 좋아하는 노래에 추가";
+"Add this song to favorites in ${applicationName}" = "${applicationName}에서 이 노래를 즐겨찾기에 추가";
+"Add this song to my favorites in ${applicationName}" = "${applicationName}에서 이 노래를 내 즐겨찾기에 추가";
+"Add this song to Liked Songs in ${applicationName}" = "${applicationName}에서 이 노래를 좋아하는 노래에 추가";
+"Add the current song to favorites in ${applicationName}" = "${applicationName}에서 지금 노래를 즐겨찾기에 추가";
+
+"Make me a mix in ${applicationName}" = "${applicationName}에서 믹스 만들어 줘";
+"Generate a mix in ${applicationName}" = "${applicationName}에서 믹스 생성";
+"Play me something new in ${applicationName}" = "${applicationName}에서 새로운 곡 틀어 줘";
+
+"Play my liked songs in ${applicationName}" = "${applicationName}에서 좋아하는 노래 재생";
+"Play my favorites in ${applicationName}" = "${applicationName}에서 즐겨찾기 재생";
+"Play my favourite songs in ${applicationName}" = "${applicationName}에서 즐겨찾는 노래 재생";
+"Shuffle my liked songs in ${applicationName}" = "${applicationName}에서 좋아하는 노래 셔플";
+
+/* Voice coverage pass: mixes, song radio, player commands, sleep timer, shuffle, add to playlist */
+"Play my loved songs in ${applicationName}" = "${applicationName}에서 좋아하는 노래 재생";
+"Play the songs I like in ${applicationName}" = "${applicationName}에서 내가 좋아하는 노래 재생";
+"Play ${mix} in ${applicationName}" = "${applicationName}에서 ${mix} 재생";
+"Play the ${mix} mix in ${applicationName}" = "${applicationName}에서 ${mix} 믹스 재생";
+"Play my mix ${mix} in ${applicationName}" = "${applicationName}에서 내 ${mix} 믹스 재생";
+"Play a mix made for me in ${applicationName}" = "${applicationName}에서 나를 위한 믹스 재생";
+"Play my mixes in ${applicationName}" = "${applicationName}에서 내 믹스 재생";
+"Play a mix like this song in ${applicationName}" = "${applicationName}에서 이 노래와 비슷한 믹스 재생";
+"Play more like this in ${applicationName}" = "${applicationName}에서 이 노래와 비슷한 곡 재생";
+"Start a radio from this song in ${applicationName}" = "${applicationName}에서 이 노래로 라디오 시작";
+"Play similar songs in ${applicationName}" = "${applicationName}에서 비슷한 곡 재생";
+"Play songs like this one in ${applicationName}" = "${applicationName}에서 이 노래 같은 곡 재생";
+"${command} in ${applicationName}" = "${applicationName}에서 ${command}";
+"${command} on ${applicationName}" = "${applicationName}에서 ${command}";
+"${applicationName} ${command}" = "${applicationName} ${command}";
+"Set a sleep timer in ${applicationName}" = "${applicationName}에서 취침 타이머 설정";
+"Set a sleep timer for ${duration} in ${applicationName}" = "${applicationName}에서 ${duration} 취침 타이머 설정";
+"Stop the music in ${duration} with ${applicationName}" = "${applicationName}에서 ${duration} 후 음악 정지";
+"Sleep timer ${duration} in ${applicationName}" = "${applicationName}에서 ${duration} 취침 타이머";
+"Shuffle my music in ${applicationName}" = "${applicationName}에서 내 음악 셔플";
+"Shuffle my library in ${applicationName}" = "${applicationName}에서 보관함 셔플";
+"Shuffle all my songs in ${applicationName}" = "${applicationName}에서 모든 노래 셔플";
+"Shuffle ${artist} in ${applicationName}" = "${applicationName}에서 ${artist} 셔플";
+"Play ${artist} shuffled in ${applicationName}" = "${applicationName}에서 ${artist} 셔플 재생";
+"Shuffle songs by ${artist} in ${applicationName}" = "${applicationName}에서 ${artist}의 노래 셔플";
+"Add this song to ${playlist} in ${applicationName}" = "${applicationName}에서 이 노래를 ${playlist}에 추가";
+"Add this song to my ${playlist} playlist in ${applicationName}" = "${applicationName}에서 이 노래를 ${playlist} 재생목록에 추가";
+"Add the current song to ${playlist} in ${applicationName}" = "${applicationName}에서 지금 노래를 ${playlist}에 추가";
