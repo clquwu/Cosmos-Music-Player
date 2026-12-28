@@ -1,0 +1,959 @@
+/* Playlist related strings */
+"playlists" = "재생목록";
+"no_playlists_yet" = "아직 재생목록이 없습니다";
+"create_playlists_instruction" = "보관함에서 노래를 추가해 재생목록을 만들어 보세요";
+"add_to_playlist" = "재생목록에 추가";
+"create_new_playlist" = "새 재생목록";
+"create_playlist" = "재생목록 생성";
+"playlist_name_placeholder" = "재생목록 이름";
+"enter_playlist_name" = "새 재생목록의 이름을 입력하세요";
+"delete_playlist" = "재생목록 삭제";
+"delete_playlist_confirmation" = "‘%@’을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.";
+"delete" = "삭제";
+"cancel" = "취소";
+"create" = "생성";
+"done" = "완료";
+"edit" = "편집";
+"edit_playlist" = "재생목록 편집";
+"save" = "저장";
+"enter_new_name" = "재생목록의 새 이름을 입력하세요";
+"manage_playlists" = "재생목록 관리";
+"playlist" = "재생목록";
+"songs_count_singular" = "노래 %d곡";
+"songs_count_plural" = "노래 %d곡";
+"created_date" = "%@에 생성됨";
+"no_songs_found" = "노래가 없습니다";
+"your_music_will_appear_here" = "음악을 추가하려면:\n\n1. 파일 앱을 열거나 ‘노래 추가’를 탭하세요\n2. 다음 중 하나를 선택하세요:\n   • iCloud Drive → Cosmos Music Player 폴더\n   • 내 iPhone → Cosmos Music Player\n3. 음악 파일을 해당 위치로 드래그하세요";
+"create_first_playlist" = "첫 재생목록을 만들어 시작해 보세요";
+
+/* General UI strings */
+"all_songs" = "모든 노래";
+"liked_songs" = "좋아하는 노래";
+"add_songs" = "파일 열기";
+"import_music_files" = "음악 파일 가져오기";
+"ok" = "확인";
+"settings" = "설정";
+"retry" = "다시 시도";
+"open_settings" = "설정 열기";
+"continue" = "계속";
+"back" = "뒤로";
+"get_started" = "시작하기";
+"im_signed_in" = "로그인했습니다";
+"its_enabled" = "사용 설정됨";
+
+/* Library and Navigation */
+"library" = "보관함";
+"artists" = "아티스트";
+"albums" = "앨범";
+"search" = "검색";
+"browse" = "찾아보기";
+"songs" = "노래";
+"processing" = "처리 중";
+"waiting" = "대기 중";
+"and_more" = "… 외 %d곡";
+
+/* Artist/Album/Track Info */
+"no_artists_found" = "아티스트가 없습니다";
+"artists_will_appear" = "보관함에 음악을 추가하면 아티스트가 여기에 표시됩니다";
+"no_albums_found" = "앨범이 없습니다";
+"albums_will_appear" = "보관함에 음악을 추가하면 앨범이 여기에 표시됩니다";
+"artist" = "아티스트";
+"album" = "앨범";
+"track_number" = "%d";
+"play" = "재생";
+"shuffle" = "셔플";
+"wrong_artist" = "다른 아티스트인가요?";
+"data_provided_by" = "데이터 제공: %@";
+"open_spotify" = "Spotify에서 열기";
+"loading_artist" = "아티스트 불러오는 중…";
+
+/* Player */
+"playing_queue" = "재생 대기열";
+"no_songs_in_queue" = "대기열에 노래가 없습니다";
+"no_track_selected" = "선택된 트랙이 없습니다";
+
+/* Search */
+"search_your_music_library" = "음악 보관함 검색";
+"find_songs_artists_albums_playlists" = "노래, 아티스트, 앨범, 재생목록 찾기";
+"no_results_found" = "검색 결과가 없습니다";
+"try_different_keywords" = "다른 검색어로 검색해 보세요";
+
+/* Context Menu Actions */
+"show_artist_page" = "아티스트 페이지 보기";
+"add_to_playlist_ellipsis" = "재생목록에 추가…";
+"delete_file" = "파일 삭제";
+"delete_file_confirmation" = "‘%@’을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.";
+
+/* Settings */
+"appearance" = "모양";
+"information" = "정보";
+"minimalist_library_icons" = "미니멀 보관함 아이콘";
+"force_dark_mode" = "다크 모드 강제";
+"version" = "버전";
+"app_name" = "앱 이름";
+"cosmos_music_player" = "Cosmos Music Player";
+"github_repository" = "GitHub 저장소";
+"use_simple_icons" = "보관함 섹션에서 색상 배경 없이 단순한 아이콘을 사용합니다.";
+"override_system_appearance" = "시스템 화면 모양을 무시하고 앱을 항상 다크 모드로 표시합니다.";
+"background_color" = "배경색";
+"choose_color_theme" = "모든 화면의 배경 효과에 사용할 색상 테마를 선택합니다.";
+"library_section" = "보관함";
+"home_sections" = "홈 섹션";
+"choose_visible_sections" = "홈 화면에 표시할 섹션을 선택합니다";
+"remove_from_library_only" = "보관함에서만 제거";
+"remove_from_library_only_description" = "켜면 트랙을 삭제할 때 보관함에서만 제거됩니다. 파일은 디스크에 그대로 남습니다.";
+"auto_folder_playlists" = "폴더에서 재생목록 자동 생성";
+"auto_folder_playlists_description" = "켜면 음악 파일이 있는 각 폴더에 대해 재생목록을 자동으로 만들고 폴더 내용과 동기화합니다.";
+"delete_folder_playlists_title" = "폴더 재생목록을 삭제할까요?";
+"delete_folder_playlists_message" = "자동 생성이 꺼졌습니다. 이미 만들어 둔 폴더 재생목록을 삭제할까요? 음악 파일은 그대로 유지됩니다.";
+"delete_folder_playlists_confirm" = "재생목록 삭제";
+"keep_folder_playlists" = "재생목록 유지";
+"player_controls" = "플레이어 제어";
+"show_lyrics_button" = "가사 버튼 표시";
+"show_sleep_timer_button" = "취침 타이머 버튼 표시";
+
+/* Liked Songs Actions */
+"add_to_liked_songs" = "좋아하는 노래에 추가";
+"remove_from_liked_songs" = "좋아하는 노래에서 제거";
+
+/* Search Categories */
+"all" = "전체";
+
+/* Sync and Connection */
+"library_out_of_sync" = "보관함 동기화 안 됨";
+"library_sync_message" = "음악 보관함이 지금 iCloud와 동기화되지 않았습니다. 다시 로그인할 때까지 일부 기능이 작동하지 않을 수 있습니다.";
+"offline_mode" = "오프라인 모드";
+"offline_mode_message" = "iCloud 동기화가 꺼져 있습니다. Documents 폴더의 음악 파일만 사용합니다.";
+"icloud_connection_required" = "iCloud 연결 필요";
+
+/* Tutorial/Onboarding */
+"welcome_to_cosmos" = "Cosmos에 오신 것을 환영합니다";
+"sign_in_to_apple_id" = "Apple ID로 로그인";
+"sign_in_message" = "음악과 즐겨찾기를 여러 기기에서 동기화하려면 Apple ID에 로그인되어 있는지 확인하세요.";
+"if_signed_in_continue" = "로그인되어 있으면 계속할 수 있습니다";
+"enable_icloud_drive" = "iCloud Drive 켜기";
+"icloud_drive_message" = "iCloud Drive를 사용하면 어느 기기에서든 음악 파일에 접근할 수 있고 즐겨찾기도 동기화됩니다.";
+"if_icloud_enabled_continue" = "iCloud Drive가 켜져 있으면 계속할 수 있습니다";
+"add_your_music" = "음악 추가하기";
+"how_to_add_music" = "음악 파일은 iCloud Drive(기기 간 동기화) 또는 이 기기 전용 로컬 저장소에 추가할 수 있습니다:";
+"open_files_app" = "파일 앱 열기";
+"navigate_to_icloud_drive" = "iCloud Drive로 이동";
+"find_cosmos_player_folder" = "Cosmos Music Player 폴더 찾기";
+"add_your_music_instruction" = "음악 추가하기";
+
+/* Tutorial Status Messages */
+"signed_in_to_apple_id" = "Apple ID에 로그인됨";
+"not_signed_in_to_apple_id" = "Apple ID에 로그인되어 있지 않음";
+"cannot_detect_apple_id_status" = "Apple ID 상태를 확인할 수 없음";
+"icloud_drive_enabled" = "iCloud Drive 사용 중";
+"icloud_drive_not_enabled" = "iCloud Drive 사용 안 함";
+"cannot_detect_icloud_status" = "iCloud Drive 상태를 확인할 수 없음";
+
+/* Tutorial Instructions */
+"find_open_files_app" = "기기에서 파일 앱을 찾아 엽니다";
+"tap_icloud_drive_sidebar" = "사이드바에서 ‘iCloud Drive’ 또는 ‘내 iPhone’을 선택합니다";
+"look_for_cosmos_folder" = "‘Cosmos Music Player’ 폴더를 찾아 엽니다";
+"copy_music_files" = "FLAC 또는 MP3 파일을 이 폴더에 복사합니다";
+
+/* Library Processing */
+"found_tracks" = "트랙 %d개 발견";
+"processing_colon" = "🎵 처리 중:";
+"waiting_colon" = "⏳ 대기 중:";
+"percent_complete" = "%d%%";
+
+/* Subtitles and descriptions */
+"songs_count" = "노래 %d곡";
+"your_favorites" = "즐겨찾기";
+"your_playlists" = "내 재생목록";
+"browse_by_artist" = "아티스트별로 찾아보기";
+"browse_by_album" = "앨범별로 찾아보기";
+"unknown_album" = "알 수 없는 앨범";
+"unknown_artist" = "알 수 없는 아티스트";
+
+/* Sync result messages */
+"sync_no_new_tracks" = "새 음악이 없습니다";
+"sync_one_new_track" = "새 노래 1곡을 찾았습니다";
+"sync_multiple_new_tracks" = "새 노래 %d곡을 찾았습니다";
+"sync_one_track_deleted" = "노래 1곡을 제거했습니다";
+"sync_multiple_tracks_deleted" = "노래 %d곡을 제거했습니다";
+"sync_no_changes" = "보관함이 최신 상태입니다";
+
+/* Equalizer strings */
+"equalizer" = "이퀄라이저";
+"graphic_equalizer" = "그래픽 이퀄라이저";
+"enable_equalizer" = "이퀄라이저 사용";
+"enable_disable_eq_description" = "그래픽 이퀄라이저를 켜거나 끕니다";
+
+/* Manual EQ Presets */
+"manual_eq_presets" = "수동 16밴드 프리셋";
+"no_manual_presets_created" = "만든 수동 프리셋이 없습니다";
+"create_manual_eq_description" = "슬라이더로 조절하는 16밴드 이퀄라이저 프리셋을 직접 만듭니다";
+"create_manual_16band_eq" = "수동 16밴드 이퀄라이저 만들기";
+"manual_16band_eq" = "수동 16밴드 이퀄라이저";
+"manual_16band_description" = "직접 조절할 수 있는 표준 ISO 주파수의 16밴드 이퀄라이저를 만듭니다";
+"adjust_bands_after_creation" = "만든 후 모든 주파수 밴드를 조절할 수 있습니다";
+"frequency_bands" = "주파수 밴드";
+"edit_equalizer" = "이퀄라이저 편집";
+"reset_to_flat" = "평탄하게 초기화";
+
+/* Imported GraphicEQ Presets */
+"imported_presets" = "가져온 프리셋";
+"no_presets_imported" = "가져온 프리셋이 없습니다";
+"import_graphiceq_description" = "GraphicEQ .txt 파일을 가져와 시작해 보세요";
+"imported_graphiceq" = "가져온 GraphicEQ";
+"import_graphiceq_file" = "GraphicEQ 파일 가져오기";
+
+/* General EQ Settings */
+"global_settings" = "전체 설정";
+"global_gain" = "전체 게인";
+"global_gain_description" = "이퀄라이저 처리 후 전체 음량을 조절합니다";
+"about_graphiceq_format" = "GraphicEQ 형식 안내";
+"import_graphiceq_format_description" = "다음 형식의 GraphicEQ .txt 파일을 가져옵니다:";
+"frequency_gain_pair_description" = "각 쌍은 주파수(Hz)와 게인(dB)을 나타냅니다";
+"delete" = "삭제";
+"export" = "내보내기";
+"edit" = "편집";
+"cancel" = "취소";
+"done" = "완료";
+"save" = "저장";
+"create" = "생성";
+"preset_info" = "프리셋 정보";
+
+/* GraphicEQ Import View */
+"import_graphiceq" = "GraphicEQ 가져오기";
+"preset_name" = "프리셋 이름";
+"enter_preset_name" = "프리셋 이름 입력";
+"import_methods" = "가져오기 방법";
+"import_from_txt_file" = ".txt 파일에서 가져오기";
+"paste_graphiceq_text" = "GraphicEQ 텍스트 붙여넣기";
+"error" = "오류";
+"format_info" = "형식 안내";
+"expected_graphiceq_format" = "올바른 GraphicEQ 형식:";
+"frequency_gain_pair" = "각 쌍: 주파수(Hz) 게인(dB)";
+
+/* Text Import View */
+"paste_graphiceq" = "GraphicEQ 붙여넣기";
+"paste_graphiceq_text_section" = "GraphicEQ 텍스트 붙여넣기";
+"example" = "예시";
+"import" = "가져오기";
+
+/* Error Messages */
+"failed_to_import" = "가져오지 못했습니다: %@";
+"file_import_failed" = "파일을 가져오지 못했습니다: %@";
+"failed_to_create" = "만들지 못했습니다: %@";
+"failed_to_export" = "프리셋을 내보내지 못했습니다";
+"failed_to_delete" = "프리셋을 삭제하지 못했습니다";
+
+/* EQ Band Information */
+"band_count_info" = "밴드 %d개(%d개에서 축소)";
+"bands_reduced_description" = "GraphicEQ 밴드 수가 iOS에서 지원하는 수보다 많습니다. 시스템이 주파수를 평균 내어 %d밴드를 %d밴드로 자동 변환합니다.";
+"bands_limited_warning" = "⚠️ GraphicEQ가 %d밴드에서 %d밴드로 축소되었습니다(iOS 제한)";
+
+/* Audio Settings */
+"audio_settings" = "오디오";
+"dsd_playback_mode" = "DSD 재생 모드";
+"dsd_playback_mode_description" = "DSD 오디오 파일(DSF/DFF)을 재생하는 방식을 선택합니다";
+"dsd_mode_auto" = "자동(안전)";
+"dsd_mode_pcm" = "PCM 변환";
+"dsd_mode_dop" = "DoP(DSD over PCM)";
+"dsd_mode_auto_description" = "iOS에서는 출력 장치가 DoP를 지원하는지 확인할 수 없어 안전하게 PCM으로 변환합니다. 호환되는 DAC에만 DoP를 직접 선택하세요";
+"dsd_mode_pcm_description" = "항상 DSD를 PCM으로 변환해 재생합니다(모든 기기와 호환)";
+"dsd_mode_dop_description" = "항상 DoP 인코딩을 사용합니다(DSD를 지원하는 외부 DAC 필요)";
+
+/* Sort Options */
+"sort_date_newest" = "추가한 날짜(최신순)";
+"sort_date_oldest" = "추가한 날짜(오래된순)";
+"sort_name_az" = "이름(오름차순)";
+"sort_name_za" = "이름(내림차순)";
+"sort_size_largest" = "크기(큰 것부터)";
+"sort_size_smallest" = "크기(작은 것부터)";
+
+/* Queue Actions */
+"play_next" = "다음 재생";
+"add_to_queue" = "대기열에 추가";
+
+/* Sleep Timer */
+"sleep_timer" = "취침 타이머";
+"sleep_timer_off" = "취침 타이머 꺼짐";
+"sleep_timer_15_minutes" = "15분";
+"sleep_timer_30_minutes" = "30분";
+"sleep_timer_45_minutes" = "45분";
+"sleep_timer_60_minutes" = "60분";
+"cancel_sleep_timer" = "취침 타이머 취소";
+
+/* Bulk Selection */
+"select" = "선택";
+"select_all" = "전체 선택";
+"bulk_actions" = "작업";
+"add_to_liked" = "좋아하는 노래에 추가";
+"remove_from_liked" = "좋아하는 노래에서 제거";
+"delete_files" = "파일 삭제";
+"delete_files_confirmation" = "파일 삭제";
+"selected_count_singular" = "%d곡 선택됨";
+"selected_count_plural" = "%d곡 선택됨";
+"delete_files_confirmation_message" = "파일 %d개를 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.";
+
+/* ============================================================
+   App Intents (Siri / Shortcuts) — added in the Siri
+   modernization pass. Keys are the English source strings.
+   ============================================================ */
+
+/* Intent titles & descriptions */
+"Resume Playback" = "재생 재개";
+"Resumes playing your music where you left off." = "멈춘 곳부터 음악을 이어서 재생합니다.";
+"Audio" = "오디오";
+"Play Music" = "음악 재생";
+"Plays a song, album, artist or playlist from your Cosmos library." = "Cosmos 보관함의 노래, 앨범, 아티스트 또는 재생목록을 재생합니다.";
+"Playback" = "재생";
+"Add to Playlist" = "재생목록에 추가";
+"Generate Mix" = "믹스 생성";
+"Builds a mix from your Cosmos library matching a mood or description and starts playing it." = "기분이나 설명에 맞는 믹스를 Cosmos 보관함에서 만들어 바로 재생합니다.";
+"Toggle Favorite" = "즐겨찾기 전환";
+"Favorite Current Song" = "현재 노래 즐겨찾기";
+"Adds the currently playing Cosmos song to Liked Songs." = "Cosmos에서 재생 중인 노래를 좋아하는 노래에 추가합니다.";
+"%@ is already in your Liked Songs." = "%@은(는) 이미 좋아하는 노래에 있습니다.";
+"Added %@ to your Liked Songs." = "%@을(를) 좋아하는 노래에 추가했습니다.";
+"There isn't a song playing in Cosmos right now." = "지금 Cosmos에서 재생 중인 노래가 없습니다.";
+"Add to Queue" = "대기열에 추가";
+"Play Playlist" = "재생목록 재생";
+"Save Mix as Playlist" = "믹스를 재생목록으로 저장";
+"Song Card" = "노래 카드";
+"Playlist Card" = "재생목록 카드";
+"Mix Card" = "믹스 카드";
+
+/* Parameter titles & prompts */
+"Track" = "트랙";
+"Play Next" = "다음 재생";
+"Playlist" = "재생목록";
+"Description" = "설명";
+"What kind of mix do you want?" = "어떤 믹스를 원하시나요?";
+
+/* Dialogs */
+"Added %@ to your favorites." = "%@을(를) 즐겨찾기에 추가했습니다.";
+"Removed %@ from your favorites." = "%@을(를) 즐겨찾기에서 제거했습니다.";
+"Added %@ to %@." = "%1$@을(를) %2$@에 추가했습니다.";
+"Added" = "추가됨";
+"Playing your mix: %@." = "내 믹스 재생 중: %@.";
+"Now playing" = "지금 재생 중";
+
+/* Errors */
+"There's no music in your Cosmos library yet." = "Cosmos 보관함에 아직 음악이 없습니다.";
+"No matching music was found in your library." = "보관함에서 일치하는 음악을 찾지 못했습니다.";
+"You can only take that action on individual songs." = "이 작업은 개별 노래에서만 할 수 있습니다.";
+"That song is already in this playlist." = "이 노래는 이미 이 재생목록에 있습니다.";
+"Your Cosmos library isn't available right now. Open Cosmos and try again." = "지금은 Cosmos 보관함을 사용할 수 없습니다. Cosmos를 연 다음 다시 시도하세요.";
+"Cosmos couldn't do that right now. Please try again." = "지금은 Cosmos에서 해당 작업을 할 수 없습니다. 다시 시도하세요.";
+"Playback failed. Please try again in the app." = "재생에 실패했습니다. 앱에서 다시 시도하세요.";
+"Your library is empty, so there's nothing to build a mix from." = "보관함이 비어 있어 믹스를 만들 수 없습니다.";
+"That mix isn't available anymore. Ask for a new one." = "이제 그 믹스는 사용할 수 없습니다. 새 믹스를 요청하세요.";
+
+/* Enum case labels */
+"Shuffle" = "셔플";
+"Repeat" = "반복";
+"Next" = "다음";
+"Last" = "마지막";
+"Like" = "좋아요";
+"Dislike" = "별로예요";
+"Unset" = "설정 안 됨";
+
+/* Entity display representations */
+"%@ by %@" = "%1$@ - %2$@";
+"album %@" = "앨범 %@";
+"%@ playlist" = "%@ 재생목록";
+"playlist %@" = "재생목록 %@";
+"^[%lld song](inflect: true)" = "%lld곡";
+"Warmup Audio Queue Result" = "오디오 대기열 준비 결과";
+
+/* Snippet cards */
+"Play next" = "다음 재생";
+"Add to queue" = "대기열에 추가";
+"Remove from favorites" = "즐겨찾기에서 제거";
+"Add to favorites" = "즐겨찾기에 추가";
+"Play playlist" = "재생목록 재생";
+"^[%lld song](inflect: true) · %lld min" = "%lld곡 · %lld분";
+"Saved" = "저장됨";
+"Save" = "저장";
+"Save mix as playlist" = "믹스를 재생목록으로 저장";
+
+/* AI playlist generation (in-app) */
+"ai_playlist_title" = "AI 재생목록";
+"ai_playlist_description" = "원하는 재생목록을 설명하세요 — 기기 내 AI가 보관함에서 어울리는 노래를 골라 줍니다.";
+"ai_playlist_placeholder" = "여유로운 저녁, 신나는 운동, 좋아하는 아티스트…";
+"ai_playlist_generate" = "생성";
+"ai_playlist_generating" = "생성 중…";
+"ai_playlist_failed" = "재생목록을 만들지 못했습니다. 다른 설명으로 시도해 보세요.";
+"ai_playlist_button" = "AI로 재생목록 만들기";
+
+"ai_playlist_created_title" = "재생목록 생성 완료";
+"ai_playlist_created_message" = "“%@” 재생목록을 노래 %d곡으로 만들었습니다.";
+
+/* In-place search bars and queue navigation */
+"search_songs" = "노래, 아티스트, 앨범 검색";
+"search_artists" = "아티스트 검색";
+"search_albums" = "앨범 검색";
+"search_playlists" = "재생목록 검색";
+
+/* Library scan interval and album-artist browsing */
+"album_artists" = "앨범 아티스트";
+"all_artists" = "모든 아티스트";
+"library_scan_frequency" = "자동 스캔";
+"library_scan_frequency_description" = "Cosmos가 시작할 때 파일을 다시 스캔하는 주기입니다. iOS는 백그라운드에서 앱을 자주 종료하므로 주기가 짧으면 거의 실행할 때마다 전체 스캔을 하게 됩니다. 동기화 버튼은 항상 즉시 다시 스캔합니다.";
+"checking_library_formats" = "오디오 형식 확인 중…";
+"scan_every_launch" = "매번 실행할 때";
+"scan_hourly" = "최대 1시간마다";
+"scan_daily" = "최대 하루에 한 번";
+"scan_weekly" = "최대 일주일에 한 번";
+"scan_manual_only" = "수동으로만";
+
+/* Playback failures the user can act on */
+"playback_track_unavailable" = "이 트랙을 재생할 수 없습니다. 파일이 이동되었거나 삭제되었을 수 있습니다.";
+"playback_download_stalled" = "다운로드가 멈췄습니다. 연결을 확인한 뒤 다시 시도하세요.";
+"playback_audio_unavailable" = "오디오 출력을 일시적으로 사용할 수 없습니다. 연결을 확인한 뒤 다시 시도하세요.";
+"playback_format_needs_phone" = "이 형식은 CarPlay에서 재생할 수 없습니다. iPhone에서 재생하거나 다른 트랙을 선택하세요.";
+
+/* Lyrics screen */
+"lyrics" = "가사";
+"close" = "닫기";
+"lyrics_copy" = "가사 복사";
+"lyrics_more_actions" = "가사 작업 더 보기";
+"lyrics_seek_hint" = "이 줄부터 노래 재생";
+"lyrics_back_to_current" = "현재 줄로 돌아가기";
+"lyrics_instrumental_break" = "간주";
+"lyrics_instrumental" = "연주곡";
+"lyrics_instrumental_message" = "이 트랙에는 가사가 없습니다";
+"lyrics_unavailable" = "가사를 볼 수 없음";
+"lyrics_unavailable_message" = "이 트랙의 가사를 찾지 못했습니다";
+"lyrics_loading" = "가사 불러오는 중";
+"lyrics_loading_message" = "메타데이터와 온라인 소스에서 가져오는 중";
+"lyrics_search_again" = "다시 검색";
+
+/* App appearance */
+"app_appearance" = "앱 모양";
+"app_appearance_description" = "Cosmos의 화면 모양을 선택하거나 기기 설정을 따르게 합니다.";
+"appearance_system" = "시스템";
+"appearance_light" = "라이트";
+"appearance_dark" = "다크";
+"lyrics_choose_version" = "버전 선택";
+"lyrics_synced" = "동기화됨";
+"queue_full_list_from_search" = "검색 결과 목록 전체를 대기열에 넣기";
+"queue_full_list_from_search_description" = "검색으로 찾은 노래를 재생하면 일치하는 곡만이 아니라 그 노래가 속한 목록 전체를 대기열에 넣습니다.";
+"split_artists_on_comma" = "쉼표로 아티스트 나누기";
+"split_artists_on_comma_description" = "아티스트 태그의 “A, B”를 두 명의 아티스트로 봅니다. “Earth, Wind & Fire”처럼 실제 이름에도 쉼표가 들어가므로 기본값은 꺼짐입니다.";
+"fetch_artist_info" = "아티스트 정보 내려받기";
+"fetch_artist_info_description" = "온라인 소스에서 아티스트 사진과 소개를 자동으로 가져옵니다. 끄면 직접 가진 앨범 아트를 대신 사용합니다.";
+"show_mixes" = "믹스";
+"show_mixes_description" = "보관함과 청취 기록을 바탕으로 나를 위한 추천, 재발견, 노래 믹스, 재생목록 믹스를 자동으로 만듭니다.";
+
+/* Additional interface localization */
+"playlist_cover" = "재생목록 커버";
+"change_cover_image" = "커버 이미지 변경";
+"remove_custom_cover" = "사용자 지정 커버 제거";
+"unknown" = "알 수 없음";
+"searching" = "검색 중…";
+"albums_count_singular" = "앨범 %d개";
+"albums_count_plural" = "앨범 %d개";
+"disc_number" = "디스크 %d";
+"imported_song_count_singular" = "노래 %d곡 가져옴";
+"imported_song_count_plural" = "노래 %d곡 가져옴";
+"songs_already_in_library" = "%d곡은 이미 보관함에 있음";
+"import_summary" = "%d곡 가져옴, %d곡 건너뜀";
+"setting_up_icloud_library" = "iCloud 음악 보관함을 준비하는 중…";
+"setting_up_offline_library" = "오프라인 음악 보관함을 준비하는 중…";
+"setting_up_local_library" = "로컬 음악 보관함을 준비하는 중…";
+"manual_parametric_eq" = "수동 파라메트릭 이퀄라이저";
+"create_manual_eq" = "수동 이퀄라이저 만들기";
+"bands" = "밴드";
+"create_parametric_eq_description" = "최대 16개 밴드를 모두 편집할 수 있는 파라메트릭 이퀄라이저 프리셋을 만듭니다.";
+"edit_parametric_bands_description" = "만든 후 모든 밴드의 주파수, 게인, Q 값을 편집할 수 있습니다.";
+"parametric_editor" = "파라메트릭 편집기";
+"band_count" = "밴드 %d / %d";
+"add_band" = "밴드 추가";
+"remove_band" = "밴드 제거";
+"selected_band" = "선택한 밴드";
+"band_number" = "밴드 %d";
+"frequency" = "주파수";
+"gain" = "게인";
+"sort_manual_order" = "수동 순서";
+"sort_artist_az" = "아티스트 A–Z";
+"sort_artist_za" = "아티스트 Z–A";
+
+/* UI refresh */
+"recently_added" = "최근 추가된 항목";
+"sync_library" = "보관함 동기화";
+"now_playing" = "지금 재생 중";
+"more_options" = "더 많은 옵션";
+"remove_from_playlist" = "재생목록에서 제거";
+"show_album" = "앨범으로 이동";
+"see_all" = "모두 보기";
+"open_now_playing" = "플레이어를 엽니다";
+"previous_track" = "이전";
+"next_track" = "다음";
+"pause" = "일시정지";
+"up_next" = "다음 재생";
+"playing_next" = "재생 예정";
+"volume" = "음량";
+"audio_output" = "오디오 출력";
+"repeat" = "반복";
+"new_playlist" = "새 재생목록";
+"close_player" = "플레이어 닫기";
+"artwork" = "앨범 아트";
+"sort_by" = "정렬";
+"toggle_on" = "켜짐";
+"toggle_off" = "꺼짐";
+"home" = "홈";
+"shuffle_all" = "모두 셔플";
+"recently_played" = "최근 재생";
+"welcome_title" = "Cosmos에 오신 것을 환영합니다";
+"welcome_message" = "음악을 추가하면 바로 들을 수 있습니다.";
+"made_by_you" = "내가 만든 믹스";
+"from_your_library" = "보관함에서";
+"continue_listening" = "이어 듣기";
+"start_listening" = "듣기 시작하기";
+"your_mixes" = "내 믹스";
+"mix_format" = "%@ 믹스";
+"rediscover" = "재발견";
+"your_artists" = "내 아티스트";
+"recent_searches" = "최근 검색";
+"clear" = "지우기";
+"grid_view" = "그리드";
+"list_view" = "목록";
+"recents" = "최근 항목";
+"play_all" = "재생";
+"made_for_you" = "나를 위한 추천";
+"on_repeat" = "반복 재생";
+"favorites_mix" = "즐겨찾기 믹스";
+"deep_cuts" = "숨은 명곡";
+"hires_mix" = "고해상도 믹스";
+"fresh_additions" = "새로 추가된 곡";
+"decade_mix_format" = "%@년대 믹스";
+"long_listens" = "긴 곡 모음";
+"your_month_format" = "%@의 음악";
+"added_in_format" = "%@에 추가됨";
+"this_time_last_year" = "작년 이맘때";
+"mix_on_repeat_desc" = "요즘 가장 많이 들은 곡";
+"mix_favorites_desc" = "좋아하는 노래";
+"mix_deep_cuts_desc" = "자주 듣는 아티스트의 아직 안 들은 곡";
+"mix_hires_desc" = "24비트 및 고샘플링 레이트 파일";
+"mix_fresh_desc" = "보관함에 가장 최근에 들어온 곡";
+"mix_decade_desc" = "그 시대의 앨범";
+"mix_long_desc" = "7분 이상인 트랙";
+"mix_artist_desc" = "전곡을 셔플로 재생";
+"mix_moment_desc" = "그때 듣던 곡";
+"mix_added_desc" = "그때 보관함에 들어온 곡";
+"library_tab" = "보관함";
+"rediscover_year_format" = "재발견 %@";
+"forgotten_favorites" = "잊고 지낸 즐겨찾기";
+"old_gems" = "오래된 보석";
+"you_recently_played" = "최근에 들은 곡";
+"mix_habit_desc" = "듣는 음악을 바탕으로";
+"mix_time_desc" = "이 시간대에 듣는 음악";
+"mix_pair_format" = "%@ & %@";
+"your_mornings" = "나의 아침";
+"your_afternoons" = "나의 오후";
+"your_evenings" = "나의 저녁";
+"your_nights" = "늦은 밤";
+"halo_style" = "배경";
+"halo_silk" = "실크";
+"halo_aurora" = "오로라";
+"halo_lines" = "라인";
+"halo_classic" = "클래식";
+"halo_glow" = "글로우";
+"halo_none" = "없음";
+"halo_motion" = "배경 움직이기";
+"halo_style_desc" = "모든 화면 뒤에 비치는 빛을 테마 색으로 표시합니다. 움직임을 끄면 배터리를 아낄 수 있습니다.";
+"theme_color" = "테마 색상";
+"theme_color_desc" = "버튼, 강조 표시, 배경 광채, 플레이어에 사용됩니다.";
+"library_items" = "보관함에 표시";
+"library_items_desc" = "보관함 탭에 나열하고 필터링할 항목을 선택합니다.";
+"listening_history" = "청취 기록";
+"clear_listening_history" = "청취 기록 삭제";
+"listening_history_desc" = "재생한 내용은 이 기기에만 저장되며, 듣기 시작하기, 나를 위한 추천, 재발견에 반영됩니다.";
+"clear_listening_history_msg" = "믹스와 최근 항목이 새로 시작됩니다. 보관함, 재생목록, 좋아하는 노래는 영향을 받지 않습니다.";
+"forgotten_favorites_desc" = "한때 좋아했지만 요즘은 안 듣는 곡";
+"long_time_no_hear" = "오랜만에 듣기";
+"long_time_no_hear_desc" = "한동안 재생하지 않은 아티스트";
+"unfinished_albums" = "다 듣지 못한 앨범";
+"unfinished_albums_desc" = "시작만 한 앨범의 나머지 곡";
+"deep_cuts_desc" = "좋아하는 아티스트의 아직 안 들은 곡";
+"first_loves" = "처음 좋아한 곡";
+"first_loves_desc" = "여기서 처음 재생한 곡";
+"decade_label_format" = "%@년대";
+"decade_mix_desc" = "보관함에서";
+"old_gems_desc" = "보관함에서 가장 오래된 곳";
+
+/* Lyrics timing */
+"lyrics_adjust_timing" = "타이밍 조정";
+"lyrics_timing_title" = "가사 타이밍";
+"lyrics_timing_earlier" = "앞당기기";
+"lyrics_timing_later" = "늦추기";
+"lyrics_timing_earlier_by" = "가사를 %@초 더 빠르게 표시";
+"lyrics_timing_later_by" = "가사를 %@초 더 늦게 표시";
+"lyrics_timing_tap_line" = "줄이 시작될 때 탭";
+"lyrics_timing_tap_line_hint" = "강조된 줄이나 다음 줄이 시작되는 순간에 탭하세요.";
+"lyrics_timing_reset" = "타이밍 초기화";
+"lyrics_timing_in_sync" = "조정 없음";
+"lyrics_timing_value_earlier" = "가사 %@초 빠르게";
+"lyrics_timing_value_later" = "가사 %@초 늦게";
+"player_background" = "플레이어 배경";
+"player_bg_artwork" = "앨범 아트";
+"player_bg_blend" = "앨범 아트 + 테마";
+"player_bg_theme" = "테마";
+"player_bg_blur" = "흐린 커버";
+"player_bg_desc" = "전체 화면 플레이어의 색을 입히는 방식입니다.";
+"siri" = "Siri";
+"siri_allowed" = "허용됨";
+"siri_not_allowed" = "허용 안 됨";
+"siri_allow" = "Siri 허용";
+"siri_open_settings" = "설정 열기";
+"siri_desc" = "Siri에게 Cosmos에서 노래, 앨범, 재생목록, 믹스를 재생하거나 재생 중인 노래를 좋아하는 노래에 추가해 달라고 요청하세요.";
+"song_mix" = "노래 믹스";
+"mix_in_the_car" = "차 안에서";
+"mix_on_headphones" = "헤드폰으로";
+"mix_bluetooth_sessions" = "블루투스로 듣기";
+"mix_out_loud" = "스피커로 크게";
+"mix_on_airplay" = "AirPlay로";
+"mix_weekend_mornings" = "주말 아침";
+"mix_weekend_afternoons" = "주말 오후";
+"mix_weekend_evenings" = "주말 저녁";
+"mix_weekend_nights" = "주말 밤";
+"mix_context_desc" = "이런 상황에서 주로 듣는 음악";
+"mix_weekend_desc" = "주말 이 시간대에 듣는 음악";
+"Play Liked Songs" = "좋아하는 노래 재생";
+"Plays the songs you liked, shuffled." = "좋아하는 노래를 셔플로 재생합니다.";
+"You haven't liked any songs in Cosmos yet." = "아직 Cosmos에서 좋아하는 노래가 없습니다.";
+"Library" = "보관함";
+"Navigation" = "탐색";
+"Mix" = "믹스";
+"siri_mix_shelf_subtitle" = "믹스 목록의 첫 번째 믹스";
+"Play Mix" = "믹스 재생";
+"Plays one of your Made for You or Rediscover mixes." = "나를 위한 추천 또는 재발견 믹스 중 하나를 재생합니다.";
+"Play ${mix}" = "${mix} 재생";
+"Playing %@." = "%@ 재생 중.";
+"Your mixes aren't ready yet. Open Cosmos once so it can make them." = "아직 믹스가 준비되지 않았습니다. Cosmos를 한 번 열어 믹스를 만들게 해 주세요.";
+"Play Song Mix" = "노래 믹스 재생";
+"Plays a mix of songs like the current song, or like a song you name." = "지금 재생 중인 노래나 지정한 노래와 비슷한 곡으로 믹스를 재생합니다.";
+"Song" = "노래";
+"Leave empty to use the song playing now." = "비워 두면 지금 재생 중인 노래를 사용합니다.";
+"Playing a mix based on %@." = "“%@”을(를) 바탕으로 한 믹스를 재생 중.";
+"I couldn't find a song called %@ in Cosmos." = "Cosmos에서 “%@”이라는 노래를 찾지 못했습니다.";
+"I couldn't find %@ in your Cosmos library." = "Cosmos 보관함에서 %@을(를) 찾지 못했습니다.";
+"Control Playback" = "재생 제어";
+"Pause, skip, go back, restart, shuffle, repeat, unlike the current song, ask what's playing or cancel the sleep timer." = "일시정지, 건너뛰기, 이전 곡, 다시 시작, 셔플, 반복, 현재 노래 좋아요 취소, 지금 재생 중인 곡 묻기, 취침 타이머 취소를 할 수 있습니다.";
+"Command" = "명령";
+"Player Command" = "플레이어 명령";
+"Pause the music" = "음악 일시정지";
+"Pause" = "일시정지";
+"Stop the music" = "음악 정지";
+"Pause playback" = "재생 일시정지";
+"Next song" = "다음 노래";
+"Skip this song" = "이 노래 건너뛰기";
+"Skip" = "건너뛰기";
+"Play the next song" = "다음 노래 재생";
+"Previous song" = "이전 노래";
+"Go back" = "이전으로";
+"Play the previous song" = "이전 노래 재생";
+"Previous" = "이전";
+"Restart this song" = "이 노래 다시 시작";
+"Play this song again" = "이 노래 다시 재생";
+"Start the song over" = "노래 처음부터";
+"Turn on shuffle" = "셔플 켜기";
+"Shuffle on" = "셔플 켜짐";
+"Shuffle the queue" = "대기열 셔플";
+"Turn off shuffle" = "셔플 끄기";
+"Shuffle off" = "셔플 꺼짐";
+"Stop shuffling" = "셔플 중지";
+"Turn on repeat" = "반복 켜기";
+"Repeat on" = "반복 켜짐";
+"Repeat the queue" = "대기열 반복";
+"Repeat all" = "전체 반복";
+"Repeat this song" = "이 노래 반복";
+"Loop this song" = "이 노래 계속 반복";
+"Repeat one" = "한 곡 반복";
+"Turn off repeat" = "반복 끄기";
+"Repeat off" = "반복 꺼짐";
+"Stop repeating" = "반복 중지";
+"Unlike this song" = "이 노래 좋아요 취소";
+"Remove this song from favorites" = "이 노래를 즐겨찾기에서 제거";
+"Remove this song from Liked Songs" = "이 노래를 좋아하는 노래에서 제거";
+"I don't like this song" = "이 노래가 싫어요";
+"What's playing" = "지금 뭐가 재생 중이야";
+"What song is this" = "이게 무슨 노래야";
+"What's this song" = "이 노래 뭐야";
+"Who sings this" = "이 노래 누가 불러";
+"Cancel the sleep timer" = "취침 타이머 취소";
+"Turn off the sleep timer" = "취침 타이머 끄기";
+"Stop the sleep timer" = "취침 타이머 중지";
+"Sleep timer cancelled." = "취침 타이머를 취소했습니다.";
+"Paused." = "일시정지했습니다.";
+"Skipped." = "건너뛰었습니다.";
+"Playing the previous song." = "이전 노래를 재생합니다.";
+"Restarting %@." = "%@을(를) 처음부터 다시 재생합니다.";
+"Shuffle is on." = "셔플을 켰습니다.";
+"Shuffle is off." = "셔플을 껐습니다.";
+"Repeat is on." = "반복을 켰습니다.";
+"Repeating %@." = "%@을(를) 반복 재생합니다.";
+"Repeat is off." = "반복을 껐습니다.";
+"%@ isn't in your Liked Songs." = "%@은(는) 좋아하는 노래에 없습니다.";
+"Now playing %@ by %@." = "지금 %2$@의 %1$@ 재생 중.";
+"%@ by %@ is paused." = "%2$@의 %1$@이(가) 일시정지 중입니다.";
+"Set Sleep Timer" = "취침 타이머 설정";
+"Stops the music in Cosmos after the time you choose." = "선택한 시간이 지나면 Cosmos의 음악이 멈춥니다.";
+"Duration" = "시간";
+"For how long?" = "얼마 동안 할까요?";
+"Stop the music in ${duration}" = "${duration} 후 음악 정지";
+"Cosmos will stop playing in %lld minutes." = "Cosmos가 %lld분 후에 재생을 멈춥니다.";
+"Sleep Timer" = "취침 타이머";
+"Sleep Timer Duration" = "취침 타이머 시간";
+"5 minutes" = "5분";
+"five minutes" = "5분";
+"10 minutes" = "10분";
+"ten minutes" = "10분";
+"15 minutes" = "15분";
+"fifteen minutes" = "15분";
+"a quarter of an hour" = "15분";
+"20 minutes" = "20분";
+"twenty minutes" = "20분";
+"30 minutes" = "30분";
+"thirty minutes" = "30분";
+"half an hour" = "30분";
+"45 minutes" = "45분";
+"forty-five minutes" = "45분";
+"three quarters of an hour" = "45분";
+"1 hour" = "1시간";
+"an hour" = "1시간";
+"one hour" = "1시간";
+"60 minutes" = "60분";
+"90 minutes" = "90분";
+"an hour and a half" = "1시간 30분";
+"one and a half hours" = "1시간 30분";
+"2 hours" = "2시간";
+"two hours" = "2시간";
+"120 minutes" = "120분";
+"Queue Song" = "대기열에 노래 넣기";
+"Plays a song you name next, or adds it to the end of the queue." = "말한 노래를 다음에 재생하거나 대기열 맨 끝에 추가합니다.";
+"Position" = "위치";
+"Queue Position" = "대기열 위치";
+"next" = "다음";
+"after this song" = "이 노래 다음";
+"later" = "나중에";
+"at the end of the queue" = "대기열 맨 끝";
+"${position}: ${songName}" = "${position}: ${songName}";
+"%@ will play next." = "%@을(를) 다음에 재생합니다.";
+"Added %@ to the queue." = "%@을(를) 대기열에 추가했습니다.";
+"Create Playlist" = "재생목록 생성";
+"Creates a playlist in Cosmos, optionally starting with the song playing now." = "Cosmos에 재생목록을 만듭니다. 지금 재생 중인 노래로 시작하게 할 수도 있습니다.";
+"Name" = "이름";
+"What should the playlist be called?" = "재생목록 이름을 뭐라고 할까요?";
+"Add the current song" = "현재 노래 추가";
+"Create the playlist ${name}" = "${name} 재생목록 만들기";
+"Created %@ with %@." = "%1$@ 재생목록을 만들었습니다. 첫 곡은 %2$@입니다.";
+"Created the playlist %@." = "%@ 재생목록을 만들었습니다.";
+"Search and Play" = "검색해서 재생";
+"Plays the playlist, mix, artist, album or song that best matches what you say." = "말한 내용과 가장 잘 맞는 재생목록, 믹스, 아티스트, 앨범 또는 노래를 재생합니다.";
+"What do you want to hear?" = "무엇을 듣고 싶으세요?";
+"Play ${query}" = "${query} 재생";
+"Open Cosmos Screen" = "Cosmos 화면 열기";
+"Opens Cosmos on Home, Library, Search, Liked Songs, Playlists, Artists, Albums, Songs or the player." = "Cosmos를 홈, 보관함, 검색, 좋아하는 노래, 재생목록, 아티스트, 앨범, 노래 또는 플레이어 화면으로 엽니다.";
+"Screen" = "화면";
+"Open ${screen}" = "${screen} 열기";
+"Home" = "홈";
+"my library" = "내 보관함";
+"Search" = "검색";
+"Liked Songs" = "좋아하는 노래";
+"favorites" = "즐겨찾기";
+"Playlists" = "재생목록";
+"Artists" = "아티스트";
+"Albums" = "앨범";
+"Songs" = "노래";
+"all songs" = "모든 노래";
+"Now Playing" = "지금 재생 중";
+"the player" = "플레이어";
+"Shuffle Music" = "음악 셔플";
+"Shuffles your whole Cosmos library, or one artist." = "Cosmos 보관함 전체 또는 한 아티스트의 곡을 셔플합니다.";
+"Artist" = "아티스트";
+"Shuffle ${artist}" = "${artist} 셔플";
+"Shuffling %@." = "%@을(를) 셔플합니다.";
+"Shuffling your library." = "보관함을 셔플합니다.";
+"Add Current Song to Playlist" = "현재 노래를 재생목록에 추가";
+"Adds the song playing in Cosmos to one of your playlists." = "Cosmos에서 재생 중인 노래를 내 재생목록 중 하나에 추가합니다.";
+"Add the current song to ${playlist}" = "현재 노래를 ${playlist}에 추가";
+"%@ is already in %@." = "%1$@은(는) 이미 %2$@에 있습니다.";
+"Song Mix" = "노래 믹스";
+"artist_info_source" = "출처: %@";
+"artist_photo_source" = "사진: %@";
+"artist_bio_summarized" = "기기에서 요약함";
+"why_play_format" = "%@ 주로 듣는 음악";
+"why_play_often" = "가장 많이 듣는 음악";
+"why_in_morning" = "아침에";
+"why_in_afternoon" = "오후에";
+"why_in_evening" = "저녁에";
+"why_at_night" = "밤에";
+"why_weekend_morning" = "주말 아침에";
+"why_weekend_afternoon" = "주말 오후에";
+"why_weekend_evening" = "주말 저녁에";
+"why_weekend_night" = "주말 밤에";
+"why_weekday_morning" = "평일 아침에";
+"why_weekday_afternoon" = "평일 오후에";
+"why_weekday_evening" = "평일 저녁에";
+"why_weekday_night" = "평일 밤에";
+"why_on_weekends" = "주말에";
+"why_on_weekdays" = "평일에";
+"why_route_car" = "차 안에서";
+"why_route_headphones" = "헤드폰으로";
+"why_route_bluetooth" = "블루투스로";
+"why_route_speaker" = "스피커로";
+"why_route_airplay" = "AirPlay로";
+"why_mostly_format" = "%@ 위주";
+"why_mostly_era_format" = "%2$@ %1$@ 위주";
+"why_era_format" = "%@ 음악 위주";
+"why_listens_format" = "%d회 재생";
+"why_artists_format" = "%@ 중심";
+"why_library_format" = "보관함에 %d곡";
+"why_faded_format" = "%d주째 쉬는 중";
+"why_lapsed_title" = "잠시 멀어진 음악";
+"why_lapsed_format" = "%@ 즐겨 듣다가 멈춘 곡";
+"why_lapsed_any" = "습관처럼 듣다가 멈춘 곡";
+"why_obsessions_title" = "한때 빠져 있던";
+"why_obsessions_desc" = "한동안 반복 재생하다가 어느 순간 안 듣게 된 아티스트";
+"playlist_mix" = "재생목록 믹스";
+"halo_size" = "크기";
+"halo_size_full" = "전체";
+"halo_size_mini" = "미니";
+"halo_shape" = "모양";
+"halo_shape_random" = "무작위";
+"choose_cover_from_photos" = "사진에서 선택";
+"choose_cover_from_files" = "파일에서 선택";
+"fresh_finds" = "새로운 발견";
+"why_fresh_mode_format" = "%@ 주로 듣는 음악 느낌의 미청취곡";
+"why_fresh_mode_any" = "가장 많이 듣는 음악 느낌의 미청취곡";
+"why_fresh_taste" = "좋아하는 음악과 비슷한 미청취곡";
+"why_fresh_loved_format" = "좋아하는 아티스트의 곡 %d곡";
+"Play Something for Now" = "지금 듣기 좋은 곡 재생";
+"Plays the mix for the way you usually listen at this time of day, on the speaker or headphones playing now." = "이 시간대에 평소 듣는 방식과 지금 연결된 스피커나 헤드폰에 맞는 믹스를 재생합니다.";
+"For Tonight" = "오늘 밤에";
+"Play something for now" = "지금 듣기 좋은 곡 재생";
+"add_music" = "음악 추가";
+"add_songs_files" = "노래 추가";
+"add_folder" = "폴더 추가";
+"music_folders" = "음악 폴더";
+"music_folders_footer" = "이 폴더들의 노래는 복사되지 않고 원래 위치 그대로 보관함에 추가됩니다. 이 기기, iCloud Drive 또는 USB 드라이브에 있는 폴더를 추가할 수 있습니다.";
+"no_music_folders" = "추가한 폴더가 없습니다";
+"folder_unsupported_title" = "지원하지 않는 폴더";
+"folder_unsupported_message" = "Cosmos에는 이 기기, iCloud Drive 또는 USB 드라이브에 있는 폴더만 추가할 수 있습니다. Google Drive, OneDrive, Dropbox, 네트워크 공유 등 다른 서비스의 폴더는 추가할 수 없습니다.";
+"folder_already_in_library" = "이 폴더는 이미 보관함의 일부입니다. Cosmos는 자체 폴더를 자동으로 스캔합니다.";
+"folder_already_linked" = "이 폴더는 이미 음악 폴더로 등록되어 있습니다.";
+"folder_added_format" = "%@ 추가됨. 노래를 찾는 중…";
+"folder_add_failed" = "이 폴더를 추가할 수 없습니다.";
+"reconnect" = "다시 연결";
+"folder_needs_reconnect" = "사용할 수 없습니다. 최신 상태로 유지하려면 다시 연결하세요.";
+"remove_folder_title" = "폴더를 제거할까요?";
+"remove_folder_message" = "폴더의 노래가 보관함에서 제거됩니다. 파일 자체는 삭제되지 않습니다.";
+"remove_folder" = "제거";
+"folders" = "폴더";
+"on_this_device" = "이 기기";
+"icloud_drive" = "iCloud Drive";
+"folder_no_songs" = "이 폴더에 노래가 없습니다";
+"folder_reconnected" = "폴더가 다시 연결되었습니다";
+"resume_on_carplay_connect" = "CarPlay에 연결되면 이어서 재생";
+"You already have %@. %@ is in it." = "%1$@이(가) 이미 있습니다. %2$@이(가) 그 안에 들어 있습니다.";
+"You already have a playlist called %@." = "%@이라는 재생목록이 이미 있습니다.";
+"various_artists" = "다양한 아티스트";
+"support_cosmos" = "Cosmos 후원하기";
+"support_prompt_message" = "Cosmos는 무료 오픈 소스입니다. 마음에 드셨다면 후원으로 계속 운영되도록 도와주세요.";
+"support_footer" = "후원은 PayPal 또는 GitHub Sponsors를 통해 진행됩니다.";
+"support_monthly_reminder" = "매달 알림";
+"support_not_now" = "지금은 안 함";
+"support_dont_ask_again" = "다시 묻지 않기";
+"support_paypal" = "PayPal로 후원";
+"support_github" = "GitHub에서 후원";
+"support_i_donated" = "후원했어요 ❤️";
+"support_thank_you_badge" = "후원해 주셔서 감사합니다";
+"sort_release_oldest" = "발매 연도(오래된순)";
+"sort_release_newest" = "발매 연도(최신순)";
+"volume_levelling" = "음량 균일화";
+"volume_levelling_off" = "끔";
+"volume_levelling_per_song" = "노래별";
+"volume_levelling_per_album" = "앨범별";
+"volume_levelling_footer" = "ReplayGain 태그를 사용해 곡마다 음량을 비슷하게 맞춥니다.";
+"import_playlist_m3u" = "재생목록 가져오기(M3U)";
+"export_playlist_m3u8" = "재생목록 내보내기(.m3u8)";
+"playlist_import_title" = "재생목록 가져오기";
+"playlist_import_summary" = "노래 %2$d곡 중 %1$d곡 가져옴";
+"playlist_import_saved_as" = "“%@”(으)로 저장됨";
+"playlist_import_not_found" = "보관함에서 찾을 수 없음";
+"playlist_import_none_matched" = "이 노래 중 보관함에 있는 곡이 없어 재생목록을 만들지 않았습니다.";
+"playlist_import_repeats" = "중복된 노래 %d곡은 한 번만 표시됩니다 – 재생목록에는 각 노래가 한 번만 들어갑니다.";
+"playlist_import_open" = "재생목록 열기";
+"playlist_import_failed" = "재생목록을 가져오지 못함";
+"playlist_import_unreadable" = "파일을 읽을 수 없습니다.";
+"playlist_import_empty" = "이 재생목록에는 노래가 없습니다.";
+"playlist_importing" = "재생목록 가져오는 중…";
+"library_add_row_subtitle" = "파일, 폴더 또는 재생목록";
+"settings_playback" = "재생";
+"settings_siri_history" = "Siri 및 기록";
+"settings_appearance_detail" = "테마, 색상, 배경";
+"settings_playback_detail" = "이퀄라이저, 음량, DSD, 플레이어 버튼";
+"settings_library_detail" = "폴더, 스캔, 믹스, 표시 항목";
+"settings_siri_history_detail" = "음성 제어, 청취 기록";
+
+"lyrics_source_format" = "출처: %@";
+"lyrics_sources" = "가사 소스";
+"lyrics_sources_priority" = "온라인 소스";
+"lyrics_sources_footer" = "내장 가사와 노래 옆에 있는 .lrc 파일을 항상 먼저 사용합니다. 온라인 소스는 이 순서대로 시도하며, 일반 텍스트보다 동기화된 가사를 우선합니다.";
+"lyrics_sources_reset_order" = "기본 순서로 초기화";
+"lyrics_clear_cache" = "캐시된 가사 삭제";
+"lyrics_clear_cache_confirm" = "캐시 삭제";
+"lyrics_clear_cache_message" = "저장된 가사가 삭제되며 다음에 볼 때 다시 가져옵니다.";
+"lyrics_clear_cache_footer" = "이미 저장된 노래를 바뀐 소스 순서로 다시 가져오려면 캐시된 가사를 삭제하세요.";
+"lyrics_source_desc_lrclib" = "동기화 가사와 일반 가사를 제공하는 개방형 커뮤니티 데이터베이스";
+"lyrics_source_desc_lyricsplus" = "여러 카탈로그의 단어·줄 단위 동기화 가사";
+"lyrics_source_desc_lrcred" = "단어 단위로 동기화된 Enhanced LRC 카탈로그";
+"lyrics_source_desc_unison" = "Better Lyrics의 크라우드소싱 시간 동기화 가사";
+"lyrics_source_desc_netease" = "국내외 아티스트를 폭넓게 다루는 카탈로그";
+"lyrics_source_desc_qqmusic" = "국내외 아티스트를 폭넓게 다루는 카탈로그";
+"lyrics_source_desc_kugou" = "동기화 가사 예비 카탈로그";
+"playback_speed" = "재생 속도";
+"show_playback_speed_button" = "재생 속도 버튼 표시";
+"playback_speed_normal" = "보통";
+"playback_speed_reset" = "초기화";
+"playback_speed_slower" = "느리게";
+"playback_speed_faster" = "빠르게";
+"playback_speed_spoken_format" = "%@배";
+"playback_speed_unavailable" = "이 트랙은 항상 보통 속도로 재생됩니다. DAC로 보내는 DSD(DoP)와 서라운드 오디오는 속도를 바꿀 수 없습니다.";
+
+
+/* Storage & Cache */
+"storage_and_cache" = "저장 공간 및 캐시";
+"settings_storage_detail" = "캐시된 앨범 아트, 아티스트 정보, 가사";
+"total_cached_data" = "캐시된 데이터 전체";
+"cache_categories" = "캐시된 항목";
+"cache_artwork" = "앨범 아트";
+"cache_artwork_desc" = "노래에서 추출한 커버로, 필요할 때 다시 읽어 옵니다";
+"cache_artist_photos" = "아티스트 사진";
+"cache_artist_photos_desc" = "내려받은 아티스트 이미지";
+"cache_artist_metadata" = "아티스트 정보 및 소개";
+"cache_artist_metadata_desc" = "캐시된 온라인 아티스트 프로필";
+"cache_lyrics" = "가사";
+"cache_lyrics_desc" = "저장된 가사 및 사용자 지정 타이밍 오프셋";
+"cache_network_temp" = "네트워크 및 임시 파일";
+"cache_network_temp_desc" = "HTTP 캐시 및 임시 내보내기 파일";
+"clear_all_caches" = "모든 캐시 삭제";
+"clear_all_caches_message" = "캐시된 앨범 아트, 아티스트 사진, 아티스트 정보, 가사, 임시 파일이 삭제됩니다. 음악 파일, 재생목록, 좋아하는 노래, 설정은 영향을 받지 않습니다.";
+"cache_safety_footer" = "캐시를 삭제하면 오디오 파일, 재생목록, 좋아하는 노래, 사용자 지정 커버, 설정은 그대로 둔 채 저장 공간만 확보합니다.";
+
+/* Remove from Library */
+"remove" = "제거";
+"remove_from_library" = "보관함에서 제거";
+"remove_from_library_confirmation" = "‘%@’을(를) 보관함에서 제거할까요? 오디오 파일은 디스크에 그대로 남습니다.";
+"remove_files_from_library_confirmation_message" = "노래 %d곡을 보관함에서 제거할까요? 오디오 파일은 디스크에 그대로 남습니다.";
+
+/* Cosmos Air */
+"interface_style" = "인터페이스 스타일";
+"style_expressive" = "생동감";
+"style_clean" = "깔끔";
+"player_bg_halo" = "헤일로";
+"air_pinned" = "고정됨";
+"air_collections" = "컬렉션";
+"queue_position" = "%2$d곡 중 %1$d곡";
+"expand_panel" = "펼치기";
+"collapse_panel" = "접기";

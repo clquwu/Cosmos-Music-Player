@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>IntentPhrases</key>
+	<array>
+		<dict>
+			<key>IntentName</key>
+			<string>INPlayMediaIntent</string>
+			<key>IntentExamples</key>
+			<array>
+				<string>Cosmos에서 내 음악 틀어 줘</string>
+				<string>Cosmos에서 즐겨찾기 틀어 줘</string>
+			</array>
+		</dict>
+		<dict>
+			<key>IntentName</key>
+			<string>INAddMediaIntent</string>
+			<key>IntentExamples</key>
+			<array>
+				<string>Cosmos에서 이 노래를 즐겨찾기에 추가해 줘</string>
+				<string>Cosmos에서 이 노래를 재생목록에 추가해 줘</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>
